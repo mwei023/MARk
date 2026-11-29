@@ -23,4 +23,5 @@ jobs:
           sudo apt-get install --yes libasound2-dev
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run build
       - run: npm test
