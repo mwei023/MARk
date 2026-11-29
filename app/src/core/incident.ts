@@ -19,6 +19,21 @@ export interface IncidentAction {
   details: string;
 }
 
+export interface ApprovalRequest {
+  id: string;
+  incidentId: string;
+  createdAt: Date;
+  action: string;
+  reason: string;
+  approved: boolean | null;
+  approvedAt: Date | null;
+  status: 'pending' | 'approved' | 'denied' | 'completed' | 'failed';
+  payload: Record<string, unknown>;
+  tokenHash: string | null;
+  tokenExpiresAt: Date | null;
+  outcome: Record<string, unknown> | null;
+}
+
 export interface Incident {
   id: string;
   createdAt: Date;
@@ -219,6 +234,65 @@ export class IncidentStore {
 
     // Update incident updated_at
     await pool.query('UPDATE incidents SET updated_at = NOW() WHERE id = $1', [incidentId]);
+  }
+
+  async createApprovalRequest(input: {
+    id: string;
+    incidentId: string;
+    action: string;
+    reason: string;
+    payload: Record<string, unknown>;
+    tokenHash: string;
+    tokenExpiresAt: Date;
+  }): Promise<ApprovalRequest> {
+    const result = await getPool().query(`
+      INSERT INTO approval_requests (id, incident_id, action, reason, payload, token_hash, token_expires_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING *
+    `, [input.id, input.incidentId, input.action, input.reason, JSON.stringify(input.payload), input.tokenHash, input.tokenExpiresAt]);
+    return this.mapApprovalRequest(result.rows[0]);
+  }
+
+  async getApprovalRequest(id: string): Promise<ApprovalRequest | null> {
+    const result = await getPool().query('SELECT * FROM approval_requests WHERE id = $1', [id]);
+    return result.rows[0] ? this.mapApprovalRequest(result.rows[0]) : null;
+  }
+
+  async getPendingApprovalRequests(): Promise<ApprovalRequest[]> {
+    const result = await getPool().query("SELECT * FROM approval_requests WHERE status = 'pending' ORDER BY created_at ASC");
+    return result.rows.map(row => this.mapApprovalRequest(row));
+  }
+
+  async decideApprovalRequest(id: string, tokenHash: string, approved: boolean): Promise<ApprovalRequest | null> {
+    const status = approved ? 'approved' : 'denied';
+    const result = await getPool().query(`
+      UPDATE approval_requests
+      SET approved = $3, approved_at = NOW(), status = $4, token_hash = NULL
+      WHERE id = $1 AND token_hash = $2 AND token_expires_at > NOW() AND status = 'pending' AND approved IS NULL
+      RETURNING *
+    `, [id, tokenHash, approved, status]);
+    return result.rows[0] ? this.mapApprovalRequest(result.rows[0]) : null;
+  }
+
+  async finishApprovalRequest(id: string, status: 'completed' | 'failed', outcome: Record<string, unknown>): Promise<void> {
+    await getPool().query('UPDATE approval_requests SET status = $2, outcome = $3 WHERE id = $1 AND status = \'approved\'', [id, status, JSON.stringify(outcome)]);
+  }
+
+  private mapApprovalRequest(row: any): ApprovalRequest {
+    return {
+      id: row.id,
+      incidentId: row.incident_id,
+      createdAt: row.created_at,
+      action: row.action,
+      reason: row.reason,
+      approved: row.approved,
+      approvedAt: row.approved_at,
+      status: row.status,
+      payload: row.payload,
+      tokenHash: row.token_hash,
+      tokenExpiresAt: row.token_expires_at,
+      outcome: row.outcome,
+    };
   }
 
   async updateStatus(incidentId: string, status: IncidentStatus): Promise<void> {

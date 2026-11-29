@@ -11,6 +11,7 @@
  */
 
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import * as dotenv from 'dotenv';
 import { eventBus } from '../core/event-bus';
 import { agentRuntime } from '../core/agent-runtime';
@@ -20,6 +21,8 @@ import { GitAgent } from '../agents/git-agent';
 import { GitHubWebhookHandler } from '../webhooks/github';
 import { repositoryRegistry } from '../repositories/registry';
 import { getPool } from '../db/postgres';
+import { issueApprovalToken, validateApprovalToken } from '../core/approval-token';
+import { createDraftPullRequest, preparePullRequestProposal } from '../agents/github-pull-request';
 
 dotenv.config({ path: '.env' });
 
@@ -146,35 +149,106 @@ app.get('/api/incidents/:id', async (req, res) => {
   }
 });
 
-/**
- * POST /api/approve - Grant approval for an action
- */
-app.post('/api/approve', async (req, res) => {
+/** Propose a patch against an allowlisted repository. This endpoint only creates a pending review. */
+app.post('/api/incidents/:id/proposals', async (req, res) => {
   try {
-    const { incidentId, approved } = req.body;
-    
-    if (!incidentId) {
-      return res.status(400).json({
-        success: false,
-        error: 'incidentId required',
-      });
-    }
+    const incident = await incidentStore.getIncident(req.params.id);
+    if (!incident) return res.status(404).json({ success: false, error: 'Incident not found' });
+    if (incident.status === 'resolved') return res.status(409).json({ success: false, error: 'Resolved incidents cannot receive proposals' });
+    const repository = incident.context.repository && repositoryRegistry.resolve(incident.context.repository);
+    if (!repository) return res.status(403).json({ success: false, error: 'Incident repository is not allowlisted' });
 
-    if (approved) {
-      await agentRuntime.grantApproval(incidentId);
-    } else {
-      await agentRuntime.denyApproval(incidentId);
+    const { title, reason, files } = req.body ?? {};
+    if (typeof title !== 'string' || !title.trim() || title.length > 200 || typeof reason !== 'string' || !reason.trim() || reason.length > 4000) {
+      return res.status(400).json({ success: false, error: 'title and reason are required and must be within size limits' });
     }
-
-    res.json({
+    const prepared = await preparePullRequestProposal({
+      owner: repository.owner,
+      repository: repository.name,
+      baseBranch: repository.defaultBranch,
+      title: title.trim(),
+      body: reason.trim(),
+      files,
+    });
+    const proposalId = `APR-${randomUUID()}`;
+    const approvalToken = issueApprovalToken(proposalId);
+    const request = await incidentStore.createApprovalRequest({
+      id: proposalId,
+      incidentId: incident.id,
+      action: prepared.payload.title,
+      reason: prepared.payload.body,
+      payload: prepared.payload as unknown as Record<string, unknown>,
+      tokenHash: approvalToken.tokenHash,
+      tokenExpiresAt: approvalToken.expiresAt,
+    });
+    await incidentStore.addAction(incident.id, {
+      timestamp: new Date(), agent: 'git-agent', action: 'propose_pull_request', tool: 'approval_request',
+      result: 'success', details: `Draft proposal ${request.id} awaits review; no repository changes have been made.`,
+      args: { proposalId: request.id, title: request.action, files: prepared.payload.files.map(file => file.path) },
+    });
+    res.status(201).json({
       success: true,
-      message: `Approval ${approved ? 'granted' : 'denied'} for incident ${incidentId}`,
+      proposal: { id: request.id, incidentId: request.incidentId, status: request.status, action: request.action, reason: request.reason, expiresAt: approvalToken.expiresAt },
+      approvalToken: approvalToken.token,
+      base: { branch: prepared.payload.baseBranch, commit: prepared.payload.baseSha },
+      changes: prepared.payload.files.map((file, index) => ({ path: file.path, before: prepared.before[index].content, after: file.content })),
     });
   } catch (error: any) {
+    const message = error instanceof Error ? error.message : 'Proposal could not be created';
+    console.error(`[API] Pull request proposal rejected: ${message}`);
     res.status(500).json({
       success: false,
-      error: error.message,
+      error: message,
     });
+  }
+});
+
+app.get('/api/approvals', async (_req, res) => {
+  try {
+    const approvals = await incidentStore.getPendingApprovalRequests();
+    res.json({ success: true, approvals: approvals.map(({ tokenHash: _tokenHash, ...approval }) => approval) });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/approvals/:id/decision', async (req, res) => {
+  const approved = req.body?.approved;
+  if (typeof approved !== 'boolean') return res.status(400).json({ success: false, error: 'approved must be a boolean' });
+  const tokenHash = validateApprovalToken(req.body?.token, req.params.id);
+  if (!tokenHash) return res.status(401).json({ success: false, error: 'Approval token is invalid or expired' });
+
+  try {
+    const request = await incidentStore.decideApprovalRequest(req.params.id, tokenHash, approved);
+    if (!request) return res.status(409).json({ success: false, error: 'Approval is expired, already decided, or no longer pending' });
+    if (!approved) {
+      await incidentStore.addAction(request.incidentId, {
+        timestamp: new Date(), agent: 'user', action: 'deny_pull_request', tool: 'approval_request', result: 'success',
+        details: `Proposal ${request.id} was denied. No repository changes were made.`,
+      });
+      return res.json({ success: true, proposalId: request.id, status: 'denied' });
+    }
+
+    try {
+      const pullRequest = await createDraftPullRequest(request);
+      await incidentStore.finishApprovalRequest(request.id, 'completed', pullRequest);
+      await incidentStore.addAction(request.incidentId, {
+        timestamp: new Date(), agent: 'git-agent', action: 'create_draft_pull_request', tool: 'github_api', result: 'success',
+        details: `Created draft pull request #${pullRequest.number}: ${pullRequest.url}`,
+        args: { proposalId: request.id, branch: pullRequest.branch, base: pullRequest.base },
+      });
+      return res.status(201).json({ success: true, proposalId: request.id, status: 'completed', pullRequest });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Pull request creation failed';
+      await incidentStore.finishApprovalRequest(request.id, 'failed', { error: message });
+      await incidentStore.addAction(request.incidentId, {
+        timestamp: new Date(), agent: 'git-agent', action: 'create_draft_pull_request', tool: 'github_api', result: 'failure',
+        details: message, args: { proposalId: request.id },
+      });
+      return res.status(502).json({ success: false, proposalId: request.id, status: 'failed', error: message });
+    }
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 

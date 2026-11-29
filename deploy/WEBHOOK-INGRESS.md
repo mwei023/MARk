@@ -45,3 +45,24 @@ Configure the repository webhook URL as
 `GITHUB_WEBHOOK_SECRET` in `app/.env`, and subscribe to `Workflow runs`.
 MARK verifies the signature and allowlists the repository from
 `MARK_REPOSITORIES` in the same environment file.
+
+## Local fix proposals and approvals
+
+The ingress intentionally exposes only `/webhooks/github`. Proposal and
+approval endpoints are available on the local API at `127.0.0.1:3101`; do not
+add them to the public Nginx or Cloudflare routes. Apply schema updates after
+deploying changes with `npm --prefix app run db:migrate`.
+
+`POST /api/incidents/:id/proposals` accepts a title, reason, and replacement
+contents for one to five existing text files. It captures the current base
+commit and file versions, returns before/after content for review, and creates
+a pending approval. The returned HMAC-signed `approvalToken` expires after 15
+minutes and is one-time. Set `MARK_APPROVAL_SECRET` to a random value of at
+least 32 bytes; `JWT_SECRET` is used only as a fallback.
+
+List pending requests with `GET /api/approvals`. Decide with
+`POST /api/approvals/:id/decision`, passing the token and `approved: true` or
+`false`. Approval creates a draft pull request from the reviewed file contents;
+it never merges the request. The base branch and file versions must still match
+the versions shown during review. Secret-bearing files and known credential
+patterns are rejected.

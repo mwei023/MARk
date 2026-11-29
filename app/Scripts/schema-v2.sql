@@ -70,5 +70,13 @@ CREATE TABLE IF NOT EXISTS approval_requests (
   approved BOOLEAN,
   approved_at TIMESTAMP
 );
+ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending';
+ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS token_hash CHAR(64);
+ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS token_expires_at TIMESTAMP;
+ALTER TABLE approval_requests ADD COLUMN IF NOT EXISTS outcome JSONB;
+UPDATE approval_requests SET status = CASE WHEN approved IS TRUE THEN 'approved' WHEN approved IS FALSE THEN 'denied' ELSE 'pending' END
+WHERE status = 'pending' AND approved IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_approval_requests_incident_id ON approval_requests(incident_id);
 CREATE INDEX IF NOT EXISTS idx_approval_requests_approved ON approval_requests(approved);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON approval_requests(status);
