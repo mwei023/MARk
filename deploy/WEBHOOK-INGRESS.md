@@ -38,6 +38,28 @@ sudo deploy/install-mark-ingress.sh
 The host requires a sudo password, which this session cannot provide. The
 script and its configuration are ready at `deploy/install-mark-ingress.sh`.
 
+## Observe the running system
+
+MARK runs as the local `mark-api.service`. Inspect it and follow its logs with:
+
+```sh
+sudo systemctl status mark-api.service
+sudo journalctl -u mark-api.service -f
+```
+
+The API is bound to loopback. From the host, query health, incidents, pending
+approvals, and measured outcomes with:
+
+```sh
+curl -s http://127.0.0.1:3101/api/health | jq
+curl -s http://127.0.0.1:3101/api/incidents | jq
+curl -s http://127.0.0.1:3101/api/approvals | jq
+curl -s http://127.0.0.1:3101/api/metrics/outcomes | jq
+```
+
+GitHub delivery attempts and workflow outcomes are also visible under the
+repository's **Settings → Webhooks → Recent Deliveries** and **Actions** tabs.
+
 ## GitHub webhook
 
 Configure the repository webhook URL as
