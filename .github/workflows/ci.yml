@@ -17,6 +17,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Install native audio build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libasound2-dev
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
