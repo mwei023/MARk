@@ -13,6 +13,40 @@ import { repositoryRegistry } from '../repositories/registry';
 
 const execFilePromise = promisify(execFile);
 
+interface DiagnosisRule {
+  failureType: string;
+  matches: string[];
+  suggestion: string;
+}
+
+const defaultDiagnosisRules: DiagnosisRule[] = [
+  {
+    failureType: 'MISSING_SYSTEM_LIBRARY',
+    matches: ['fatal error:', 'no such file or directory', 'asoundlib.h'],
+    suggestion: 'Install the OS development package that provides ALSA headers (libasound2-dev on Debian or Ubuntu) before running npm ci.',
+  },
+  {
+    failureType: 'MISSING_DEPENDENCY',
+    matches: ['cannot find module'],
+    suggestion: 'Check the package manifest and lockfile, then run npm ci in the repository to restore locked dependencies.',
+  },
+  {
+    failureType: 'TYPE_ERROR',
+    matches: ['type error'],
+    suggestion: 'Review the TypeScript diagnostic in the workflow logs and correct the reported type mismatch.',
+  },
+  {
+    failureType: 'LINT_FAILURE',
+    matches: ['eslint'],
+    suggestion: 'Review the lint diagnostics and fix the reported source issues.',
+  },
+  {
+    failureType: 'TEST_FAILURE',
+    matches: ['test', 'failed'],
+    suggestion: 'Inspect the failing test name and assertion in the workflow logs, then reproduce it in the target repository.',
+  },
+];
+
 function sanitizeLogs(input: string): string {
   return input
     .replace(/\u001b\[[0-9;]*m/g, '')
@@ -77,6 +111,7 @@ export class GitAgent extends Agent {
       name: 'suggest_fix',
       description: 'Suggest a fix based on failure type',
       func: async (args) => {
+        if (typeof args.suggestion === 'string' && args.suggestion.trim()) return args.suggestion;
         const failureType = args.failureType.toLowerCase();
         
         if (failureType.includes('dependency') || failureType.includes('npm')) {
@@ -165,10 +200,11 @@ export class GitAgent extends Agent {
 
       // Step 2: Analyze the logs for known patterns
       console.log('[GitAgent] Step 2: Analyzing logs for known patterns...');
-      const failureType = this.classifyFailure(logResult.result);
+      const diagnosis = this.classifyFailure(logResult.result);
+      const failureType = diagnosis.failureType;
       await incidentStore.addAction(incident.id, {
         timestamp: new Date(), agent: this.name, action: 'classify_failure', tool: 'rule_classifier',
-        result: 'success', details: `Classified workflow logs as ${failureType}`,
+        result: 'success', details: `Classified workflow logs as ${failureType} using ${diagnosis.rule}`,
       });
       
       // Step 3: Get diff to understand what changed
@@ -185,7 +221,7 @@ export class GitAgent extends Agent {
       console.log(`[GitAgent] Step 4: Classified as: ${failureType}`);
       const fixResult = await this.executeTool(
         'suggest_fix',
-        { failureType },
+        { failureType, suggestion: diagnosis.suggestion },
         { environment: 'production' }
       );
 
@@ -226,26 +262,58 @@ export class GitAgent extends Agent {
     }
   }
 
-  private classifyFailure(logs: string): string {
+  private classifyFailure(logs: string): { failureType: string; rule: string; suggestion: string } {
     const lower = logs.toLowerCase();
-    
-    if (lower.includes('cannot find module') || lower.includes('npm err')) {
-      return 'MISSING_DEPENDENCY';
+
+    for (const rule of this.getDiagnosisRules()) {
+      if (rule.matches.every(match => lower.includes(match.toLowerCase()))) {
+        return {
+          failureType: rule.failureType,
+          rule: rule.failureType,
+          suggestion: rule.suggestion,
+        };
+      }
     }
-    if (lower.includes('type error') || lower.includes('typescript')) {
-      return 'TYPE_ERROR';
+
+    if (lower.includes('npm err') || lower.includes('npm error code e')) {
+      return {
+        failureType: 'MISSING_DEPENDENCY',
+        rule: 'NPM_INSTALL_ERROR',
+        suggestion: 'Inspect the npm error code and lockfile mismatch in the workflow logs; do not run an unreviewed dependency update.',
+      };
     }
-    if (lower.includes('eslint') || lower.includes('lint error')) {
-      return 'LINT_FAILURE';
+    if (lower.includes('typescript')) {
+      return { failureType: 'TYPE_ERROR', rule: 'TYPESCRIPT_DIAGNOSTIC', suggestion: 'Review and correct the TypeScript diagnostics in the workflow logs.' };
     }
-    if (lower.includes('test') && lower.includes('failed')) {
-      return 'TEST_FAILURE';
+    if (lower.includes('lint error')) {
+      return { failureType: 'LINT_FAILURE', rule: 'LINT_DIAGNOSTIC', suggestion: 'Review the lint diagnostics and fix the reported source issues.' };
     }
     if (lower.includes('build failed')) {
-      return 'BUILD_FAILURE';
+      return { failureType: 'BUILD_FAILURE', rule: 'BUILD_FAILURE_MARKER', suggestion: 'Inspect the first failing build step and its error output.' };
     }
-    
-    return 'UNKNOWN';
+
+    return { failureType: 'UNKNOWN', rule: 'NO_MATCH', suggestion: 'No configured rule matched. Review the workflow logs before proposing a change.' };
+  }
+
+  private getDiagnosisRules(): DiagnosisRule[] {
+    const configured = process.env.MARK_DIAGNOSIS_RULES;
+    if (!configured) return defaultDiagnosisRules;
+
+    try {
+      const parsed = JSON.parse(configured);
+      if (!Array.isArray(parsed) || parsed.length > 50) throw new Error('Expected an array of at most 50 rules');
+      const rules = parsed.filter((rule): rule is DiagnosisRule =>
+        rule && typeof rule.failureType === 'string' && rule.failureType.length <= 80 &&
+        Array.isArray(rule.matches) && rule.matches.length > 0 && rule.matches.length <= 10 &&
+        rule.matches.every((match: unknown) => typeof match === 'string' && match.length > 0 && match.length <= 160) &&
+        typeof rule.suggestion === 'string' && rule.suggestion.length <= 500,
+      );
+      if (rules.length !== parsed.length) throw new Error('One or more rules have invalid fields');
+      return [...rules, ...defaultDiagnosisRules];
+    } catch (error) {
+      console.warn(`[GitAgent] Ignoring invalid MARK_DIAGNOSIS_RULES: ${error instanceof Error ? error.message : String(error)}`);
+      return defaultDiagnosisRules;
+    }
   }
 
 }
