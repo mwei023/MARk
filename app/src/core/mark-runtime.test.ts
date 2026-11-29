@@ -107,6 +107,7 @@ const run = async (): Promise<void> => {
   const originalAddAction = incidentStore.addAction.bind(incidentStore);
   const originalUpdateStatus = incidentStore.updateStatus.bind(incidentStore);
   const originalResolveIncident = incidentStore.resolveIncident.bind(incidentStore);
+  const originalFindApprovalByMergeCommit = incidentStore.findApprovalByMergeCommit.bind(incidentStore);
 
   try {
     (incidentStore as any).createIncident = async (input: any) => {
@@ -116,6 +117,7 @@ const run = async (): Promise<void> => {
     (incidentStore as any).addAction = async () => {};
     (incidentStore as any).updateStatus = async () => {};
     (incidentStore as any).resolveIncident = async () => {};
+    (incidentStore as any).findApprovalByMergeCommit = async () => null;
 
     const gitAgent = new GitAgent();
     (gitAgent as any).executeTool = async (toolName: string) => ({
@@ -136,6 +138,7 @@ const run = async (): Promise<void> => {
     (incidentStore as any).addAction = originalAddAction;
     (incidentStore as any).updateStatus = originalUpdateStatus;
     (incidentStore as any).resolveIncident = originalResolveIncident;
+    (incidentStore as any).findApprovalByMergeCommit = originalFindApprovalByMergeCommit;
   }
 
   assert.equal(bus.getRecentEvents('user.command.received', 10).length, 5);
