@@ -61,6 +61,6 @@ export const clearDocuments = async () => {
 };
 
 export const shutdown = async () => {
-  const { shutdown: dbShutdown } = await import('./db/postgres');
+  const { shutdown: dbShutdown } = await import('./db/postgres.js');
   await dbShutdown();
 };

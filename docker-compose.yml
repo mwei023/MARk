@@ -8,7 +8,7 @@ services:
   # Vector Database
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: jarvis-db
+    container_name: mark-postgres
     environment:
       POSTGRES_USER: mwei
       POSTGRES_PASSWORD: ${DB_PASSWORD}
@@ -16,11 +16,11 @@ services:
     ports:
       - "5433:5432"
     volumes:
-      - ./data/postgres:/var/lib/postgresql/data
-      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+      - mark-postgres:/var/lib/postgresql/data
+      - ./app/Scripts/schema-v2.sql:/docker-entrypoint-initdb.d/10-mark-schema.sql:ro
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U jarvis"]
+      test: ["CMD-SHELL", "pg_isready -U mwei -d jarvis_memory"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -42,9 +42,11 @@ services:
       dockerfile: Dockerfile
     container_name: jarvis-api
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3010:3000"
     environment:
       - NODE_ENV=development
+      - API_PORT=3000
+      - API_HOST=0.0.0.0
       - OLLAMA_HOST=http://host.docker.internal:11434  # Special for Docker Desktop
       - DATABASE_URL=postgres://jarvis:${DB_PASSWORD}@postgres:5432/jarvis_memory
       - REDIS_URL=redis://redis:6379
@@ -57,3 +59,6 @@ services:
       - ./app:/usr/src/app
       - /usr/src/app/node_modules
     command: npm run dev
+
+volumes:
+  mark-postgres:

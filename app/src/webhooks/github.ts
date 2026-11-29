@@ -6,6 +6,8 @@
 import { Request, Response } from 'express';
 import { EventBus } from '../core/event-bus';
 import { Event, GitHubWorkflowFailedEvent } from '../core/events';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { incidentStore } from '../core/incident';
 
 export class GitHubWebhookHandler {
   constructor(private eventBus: EventBus) {}
@@ -19,25 +21,37 @@ export class GitHubWebhookHandler {
       const eventType = req.headers['x-github-event'] as string;
       const signature = req.headers['x-hub-signature-256'] as string;
 
-      // In production: verify signature
-      // const isValid = this.verifyGitHubSignature(req.body, signature);
-      // if (!isValid) return res.status(401).send('Unauthorized');
+      if (!this.verifyGitHubSignature((req as any).rawBody, signature)) {
+        return res.status(401).send('Unauthorized');
+      }
 
       const payload = req.body;
 
       console.log(`[GitHub Webhook] Received ${eventType} event`);
 
+      let internalEvents: Event[];
       try {
-        const internalEvents = this.parseGitHubEvent(eventType, payload);
-        
-        for (const event of internalEvents) {
-          await this.eventBus.emit(event);
-        }
-
-        res.status(200).json({ status: 'received' });
+        internalEvents = this.parseGitHubEvent(eventType, payload);
       } catch (error) {
         console.error('[GitHub Webhook] Parse error:', error);
         res.status(400).json({ error: 'Invalid payload' });
+        return;
+      }
+      try {
+        // Persist before acknowledging. GitHub expects a fast response; log
+        // retrieval and diagnosis run asynchronously from the durable queue.
+        for (const event of internalEvents) await incidentStore.recordEvent(event);
+        res.status(202).json({ status: 'accepted', queued: internalEvents.length });
+        setImmediate(() => {
+          for (const event of internalEvents) {
+            void this.eventBus.emit(event).catch(error => {
+              console.error(`[GitHub Webhook] Queued event ${event.id} failed; retry worker will pick it up`);
+            });
+          }
+        });
+      } catch (error) {
+        console.error('[GitHub Webhook] Could not persist delivery:', error);
+        res.status(503).json({ error: 'Event could not be durably queued; redeliver this webhook from GitHub' });
       }
     };
   }
@@ -113,7 +127,7 @@ export class GitHubWebhookHandler {
     // Only care about failures and completions
     if (conclusion === 'failure' || conclusion === 'timed_out') {
       const event: GitHubWorkflowFailedEvent = {
-        id: `GH-WORKFLOW-${payload.workflow_run.id}-${Date.now()}`,
+        id: `GH-WORKFLOW-${payload.repository.full_name}-${payload.workflow_run.id}`,
         timestamp: new Date(),
         source: 'github',
         type: 'github.workflow.failed',
@@ -136,7 +150,7 @@ export class GitHubWebhookHandler {
 
     if (conclusion === 'success') {
       return [{
-        id: `GH-WORKFLOW-${payload.workflow_run.id}-${Date.now()}`,
+        id: `GH-WORKFLOW-${payload.repository.full_name}-${payload.workflow_run.id}`,
         timestamp: new Date(),
         source: 'github',
         type: 'github.workflow.completed',
@@ -218,9 +232,11 @@ export class GitHubWebhookHandler {
     return [];
   }
 
-  private verifyGitHubSignature(body: any, signature: string): boolean {
-    // TODO: Implement HMAC verification with webhook secret
-    // For now: accept all
-    return true;
+  private verifyGitHubSignature(body: Buffer | undefined, signature: string | undefined): boolean {
+    const secret = process.env.GITHUB_WEBHOOK_SECRET;
+    if (!secret || !body || !signature || !/^sha256=[a-f0-9]{64}$/i.test(signature)) return false;
+    const expected = Buffer.from(`sha256=${createHmac('sha256', secret).update(body).digest('hex')}`);
+    const supplied = Buffer.from(signature);
+    return expected.length === supplied.length && timingSafeEqual(expected, supplied);
   }
 }

@@ -34,6 +34,12 @@ export class PolicyEngine {
   }
 
   private initializeDefaultPolicies(): void {
+    this.addRule({
+      condition: (ctx) => ['fetch_logs', 'fetch_diff', 'check_commit', 'suggest_fix'].includes(ctx.action) && ctx.risk === 'low',
+      decision: 'auto',
+      reason: 'Repository diagnostics are read-only',
+    });
+
     // ✅ Low-risk automatic actions
     this.addRule({
       condition: (ctx) => ctx.action === 'health_check' && ctx.risk === 'low',

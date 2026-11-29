@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/core/mark-runtime.test.ts",
+    "src/api/server-v2.ts",
+    "src/types/**/*.d.ts"
+  ]
+}

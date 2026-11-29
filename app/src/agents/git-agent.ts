@@ -7,10 +7,20 @@ import { Agent } from '../core/agent-runtime';
 import { Event } from '../core/events';
 import { incidentStore } from '../core/incident';
 import { eventBus } from '../core/event-bus';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { repositoryRegistry } from '../repositories/registry';
 
-const execPromise = promisify(exec);
+const execFilePromise = promisify(execFile);
+
+function sanitizeLogs(input: string): string {
+  return input
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .replace(/\b(Bearer\s+)\S+/gi, '$1[REDACTED]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(AKIA[0-9A-Z]{16})\b/g, '[REDACTED_AWS_KEY]')
+    .replace(/((?:token|password|passwd|secret|api[_-]?key|authorization)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]');
+}
 
 export class GitAgent extends Agent {
   constructor() {
@@ -23,8 +33,24 @@ export class GitAgent extends Agent {
       name: 'fetch_logs',
       description: 'Fetch build logs from a GitHub Actions run',
       func: async (args) => {
-        // In real implementation: fetch from GitHub API
-        return `Logs from workflow run ${args.runId}: [simulated logs]`;
+        const token = process.env.GITHUB_TOKEN;
+        if (!token) throw new Error('GITHUB_TOKEN is required to retrieve workflow logs');
+        const match = String(args.repository ?? '').match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+        if (!match || !/^\d+$/.test(String(args.runId ?? ''))) throw new Error('Invalid GitHub repository or run id');
+        const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+        const base = `https://api.github.com/repos/${match[1]}/${match[2]}/actions/runs/${args.runId}`;
+        const jobsResponse = await fetch(`${base}/jobs?per_page=100`, { headers, signal: AbortSignal.timeout(15_000) });
+        if (!jobsResponse.ok) throw new Error(`GitHub jobs API returned ${jobsResponse.status}`);
+        const jobs = await jobsResponse.json() as { jobs?: Array<{ id: number; name: string }> };
+        const logs: string[] = [];
+        for (const job of jobs.jobs ?? []) {
+          const response = await fetch(`https://api.github.com/repos/${match[1]}/${match[2]}/actions/jobs/${job.id}/logs`, { headers, signal: AbortSignal.timeout(20_000) });
+          if (!response.ok) { logs.push(`Job ${job.name}: logs unavailable (${response.status})`); continue; }
+          const jobLogs = await response.text();
+          logs.push(`--- ${job.name} ---\n${sanitizeLogs(jobLogs).slice(0, 100_000)}`);
+        }
+        if (!logs.length) throw new Error('The workflow run has no accessible job logs');
+        return logs.join('\n').slice(0, 500_000);
       },
     });
 
@@ -32,12 +58,9 @@ export class GitAgent extends Agent {
       name: 'fetch_diff',
       description: 'Get git diff for a commit',
       func: async (args) => {
-        try {
-          const { stdout } = await execPromise(`git -C ${args.repo} diff ${args.commit}~1..${args.commit}`);
-          return stdout;
-        } catch (error) {
-          return `Failed to fetch diff: ${error}`;
-        }
+        if (!/^[a-f0-9]{7,40}$/i.test(String(args.commit ?? ''))) throw new Error('Invalid commit SHA');
+        const { stdout } = await execFilePromise('git', ['-C', String(args.repo), 'diff', `${args.commit}~1..${args.commit}`], { timeout: 15000, maxBuffer: 1_000_000 });
+        return stdout.slice(0, 1_000_000);
       },
     });
 
@@ -87,31 +110,43 @@ export class GitAgent extends Agent {
   }
 
   async handle(event: Event): Promise<void> {
-    if (!event.data.repository) {
+    const data = event.data as Record<string, any>;
+    if (!data.repository) {
       console.warn('[GitAgent] Missing repository in event');
       return;
     }
 
-    console.log(`[GitAgent] Handling ${event.type} for ${event.data.repository}`);
+    console.log(`[GitAgent] Handling ${event.type} for ${data.repository}`);
+    const repository = repositoryRegistry.resolve(data.repository);
+    if (!repository) {
+      throw new Error(`Repository is not allowlisted: ${data.repository}`);
+    }
 
     // Create incident for tracking
     const incident = await incidentStore.createIncident({
-      title: `Build failed: ${event.data.repository}`,
-      description: event.data.failureMessage || 'GitHub workflow failed',
-      severity: event.severity,
+      title: `Build failed: ${repository.fullName}`,
+      description: data.failureMessage || 'GitHub workflow failed',
+      severity: event.severity === 'critical' ? 'critical' : 'medium',
       status: 'investigating',
       triggerEvent: event.type,
       triggerEventId: event.id,
       correlationId: event.correlationId || event.id,
       assignedAgent: this.name,
-      tags: ['build', 'github', event.data.branch || 'unknown-branch'],
+      tags: ['build', 'github', data.branch || 'unknown-branch'],
       context: {
-        repository: event.data.repository,
-        commit: event.data.commit,
-        branch: event.data.branch,
-        workflowName: event.data.workflowName,
+        repository: repository.fullName,
+        localPath: repository.localPath,
+        commit: data.commit,
+        branch: data.branch,
+        workflowName: data.workflowName,
       },
     });
+
+    if (incident.duplicate && incident.actions.some(action => action.action === 'execute_fetch_logs' && action.result === 'success')) {
+      console.log(`[GitAgent] Duplicate delivery for ${incident.id}; completed investigation retained`);
+      return;
+    }
+    if (incident.duplicate) await incidentStore.updateStatus(incident.id, 'investigating');
 
     console.log(`[GitAgent] Created incident ${incident.id}`);
 
@@ -121,29 +156,30 @@ export class GitAgent extends Agent {
       
       const logResult = await this.executeTool(
         'fetch_logs',
-        { runId: event.data.runId },
+        { runId: data.runId, repository: repository.fullName },
         { environment: 'production' }
       );
       
-      if (logResult.success) {
-        await incidentStore.addAction(incident.id, logResult.action);
-      }
+      await incidentStore.addAction(incident.id, logResult.action);
+      if (!logResult.success) throw new Error('GitHub workflow logs could not be retrieved');
 
       // Step 2: Analyze the logs for known patterns
       console.log('[GitAgent] Step 2: Analyzing logs for known patterns...');
       const failureType = this.classifyFailure(logResult.result);
+      await incidentStore.addAction(incident.id, {
+        timestamp: new Date(), agent: this.name, action: 'classify_failure', tool: 'rule_classifier',
+        result: 'success', details: `Classified workflow logs as ${failureType}`,
+      });
       
       // Step 3: Get diff to understand what changed
       console.log('[GitAgent] Step 3: Fetching git diff...');
       const diffResult = await this.executeTool(
         'fetch_diff',
-        { repo: event.data.repository, commit: event.data.commit },
+        { repo: repository.localPath, commit: data.commit },
         { environment: 'production' }
       );
       
-      if (diffResult.success) {
-        await incidentStore.addAction(incident.id, diffResult.action);
-      }
+      await incidentStore.addAction(incident.id, diffResult.action);
 
       // Step 4: Classify and suggest fix
       console.log(`[GitAgent] Step 4: Classified as: ${failureType}`);
@@ -153,17 +189,11 @@ export class GitAgent extends Agent {
         { environment: 'production' }
       );
 
-      if (fixResult.success) {
-        await incidentStore.addAction(incident.id, fixResult.action);
-      }
+      await incidentStore.addAction(incident.id, fixResult.action);
 
-      // Step 5: Attempt automatic fix if low-risk
-      if (this.isAutoFixable(failureType)) {
-        console.log(`[GitAgent] Failure is auto-fixable: ${failureType}`);
-        await this.attemptAutoFix(incident.id, failureType, event.data);
-      } else {
-        console.log(`[GitAgent] Failure requires manual investigation`);
-        await incidentStore.updateStatus(incident.id, 'open');
+      // Fixes are proposals only until approval and PR creation are wired.
+      console.log(`[GitAgent] Failure requires manual investigation`);
+      await incidentStore.updateStatus(incident.id, 'open');
         
         // Emit event for escalation
         await eventBus.emit({
@@ -179,8 +209,6 @@ export class GitAgent extends Agent {
             suggestion: fixResult.result,
           },
         } as any);
-      }
-
     } catch (error) {
       console.error('[GitAgent] Error handling event:', error);
       await incidentStore.updateStatus(incident.id, 'escalated');
@@ -194,6 +222,7 @@ export class GitAgent extends Agent {
         result: 'failure',
         details: `Error: ${error instanceof Error ? error.message : String(error)}`,
       });
+      throw error;
     }
   }
 
@@ -219,66 +248,4 @@ export class GitAgent extends Agent {
     return 'UNKNOWN';
   }
 
-  private isAutoFixable(failureType: string): boolean {
-    // Only low-risk fixes are automatic
-    return failureType === 'MISSING_DEPENDENCY' || failureType === 'LINT_FAILURE';
-  }
-
-  private async attemptAutoFix(incidentId: string, failureType: string, eventData: any): Promise<void> {
-    console.log(`[GitAgent] Attempting auto-fix for ${failureType}`);
-
-    try {
-      if (failureType === 'MISSING_DEPENDENCY') {
-        // Create a branch to fix dependencies
-        const branchName = `auto-fix/deps-${Date.now()}`;
-        await execPromise(`git -C ${eventData.repository} checkout -b ${branchName}`);
-        await execPromise(`npm install`);
-        
-        await incidentStore.addAction(incidentId, {
-          timestamp: new Date(),
-          agent: this.name,
-          action: 'auto_fix_dependencies',
-          tool: 'git',
-          result: 'success',
-          details: `Created branch ${branchName} and ran npm install`,
-        });
-
-        await incidentStore.resolveIncident(incidentId, {
-          action: 'Auto-fixed dependencies',
-          success: true,
-          details: 'Ran npm install and created PR',
-        });
-      }
-
-      if (failureType === 'LINT_FAILURE') {
-        // Auto-fix linting
-        await execPromise(`npm run lint:fix`);
-        
-        await incidentStore.addAction(incidentId, {
-          timestamp: new Date(),
-          agent: this.name,
-          action: 'auto_fix_lint',
-          tool: 'linter',
-          result: 'success',
-          details: 'Ran lint:fix and committed changes',
-        });
-
-        await incidentStore.resolveIncident(incidentId, {
-          action: 'Auto-fixed linting',
-          success: true,
-          details: 'Ran lint:fix and created PR',
-        });
-      }
-    } catch (error) {
-      console.error('[GitAgent] Auto-fix failed:', error);
-      await incidentStore.addAction(incidentId, {
-        timestamp: new Date(),
-        agent: this.name,
-        action: 'auto_fix_failed',
-        tool: 'git',
-        result: 'failure',
-        details: `Auto-fix attempt failed: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    }
-  }
 }

@@ -1,19 +1,16 @@
-import { Capability, register } from './registry';
-import { exec } from 'child_process';
-import { promisify } from 'util';
-const execPromise = promisify(exec);
-const ALLOWED = ['ls', 'df', 'free', 'uptime', 'whoami', 'pwd', 'ps'];
+import { executeLocal, routeLocally } from '../router';
+import { Capability } from './registry';
 
-export class ShellCapability implements Capability {
-  id = "shell:local"; name = "Local Shell"; provides = ALLOWED;
-  async execute(method: string, args: { command: string }) {
-    if (!ALLOWED.includes(method)) return `❌ '${method}' not allowed`;
-    const dangerous = ['rm -rf', 'sudo', '>', '|', ';', '`', '$('];
-    if (dangerous.some(p => args.command.includes(p))) return `❌ Unsafe pattern`;
-    try {
-      const { stdout } = await execPromise(args.command, { timeout: 15000 });
-      return stdout.trim().slice(0, 500) + (stdout.length > 500 ? '…' : '');
-    } catch (e: any) { return `❌ ${e.message}`; }
+/** Host capability exposing only MARK's fixed, locally routed read operations. */
+export class LocalHostCapability implements Capability {
+  id = 'host.local';
+  name = 'Local host diagnostics';
+  provides = ['time', 'date', 'files', 'system', 'memory'];
+
+  canHandle(input: string): boolean { return routeLocally(input) !== null; }
+  async execute(input: string): Promise<string> {
+    const intent = routeLocally(input);
+    if (!intent) throw new Error('Unsupported local operation');
+    return executeLocal(intent);
   }
 }
-register(new ShellCapability());

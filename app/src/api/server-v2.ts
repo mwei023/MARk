@@ -18,11 +18,21 @@ import { incidentStore } from '../core/incident';
 import { gateway } from '../core/gateway';
 import { GitAgent } from '../agents/git-agent';
 import { GitHubWebhookHandler } from '../webhooks/github';
+import { repositoryRegistry } from '../repositories/registry';
+import { getPool } from '../db/postgres';
 
 dotenv.config({ path: '.env' });
 
+// Explicit allowlist format: {"owner/repo":"/absolute/local/path"}.
+if (process.env.MARK_REPOSITORIES) {
+  const repositories = JSON.parse(process.env.MARK_REPOSITORIES) as Record<string, string>;
+  for (const [fullName, localPath] of Object.entries(repositories)) {
+    repositoryRegistry.registerLocal(fullName, localPath);
+  }
+}
+
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '2mb', verify: (req, _res, buffer) => { (req as any).rawBody = Buffer.from(buffer); } }));
 
 // ─────────────────────────────────────────────────────────────
 // Setup Agents
@@ -38,6 +48,9 @@ agentRuntime.registerAgent(gitAgent);
 // Event Bus Setup: Route events through gateway to agents
 // ─────────────────────────────────────────────────────────────
 eventBus.subscribeAll(async (event) => {
+  await incidentStore.recordEvent(event);
+  if (!await incidentStore.startEvent(event.id)) return;
+  try {
   const decision = gateway.classify(event);
   
   console.log(`[Gateway] ${event.type} → ${decision.path} (agent: ${decision.agent})`);
@@ -52,7 +65,33 @@ eventBus.subscribeAll(async (event) => {
     // TODO: Notify user
     console.log('[Gateway] Escalating for manual review');
   }
+    await incidentStore.finishEvent(event.id);
+  } catch (error) {
+    await incidentStore.retryEvent(event.id, error);
+    throw error;
+  }
 });
+
+let drainingEvents = false;
+const drainPendingEvents = async (): Promise<void> => {
+  if (drainingEvents) return;
+  drainingEvents = true;
+  try {
+    const pending = await incidentStore.getPendingEvents();
+    for (const event of pending) {
+      try { await eventBus.emit(event); }
+      catch { /* retry/dead status is stored by the subscriber */ }
+    }
+  } catch {
+    console.error('[Event Worker] Could not read durable queue');
+  } finally {
+    drainingEvents = false;
+  }
+};
+void incidentStore.recoverInterruptedEvents().then(drainPendingEvents).catch(() => {
+  console.error('[Event Worker] Could not recover interrupted events');
+});
+setInterval(() => { void drainPendingEvents(); }, 5000).unref();
 
 // ─────────────────────────────────────────────────────────────
 // Webhook Receivers
@@ -185,12 +224,23 @@ app.post('/api/command', async (req, res) => {
 /**
  * GET /api/health - Health check
  */
-app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    uptime: process.uptime(),
-    timestamp: new Date().toISOString(),
-  });
+app.get('/api/health', async (_req, res) => {
+  try {
+    await getPool().query('SELECT 1');
+    res.json({
+      status: 'ok',
+      uptime: process.uptime(),
+      database: 'connected',
+      allowlistedRepositories: repositoryRegistry.list().length,
+      githubLogAccess: process.env.GITHUB_TOKEN ? 'configured' : 'missing',
+      webhookVerification: process.env.GITHUB_WEBHOOK_SECRET ? 'configured' : 'missing',
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as any).code) : 'unknown';
+    console.error(`[API] Database readiness check failed (${code})`);
+    res.status(503).json({ status: 'degraded', database: 'unavailable', timestamp: new Date().toISOString() });
+  }
 });
 
 /**
@@ -216,14 +266,15 @@ app.get('/api/status', async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 // Start Server
 // ─────────────────────────────────────────────────────────────
-const PORT = process.env.API_PORT || 3001;
-app.listen(PORT, '0.0.0.0', () => {
+const PORT = Number(process.env.API_PORT || 3101);
+const HOST = process.env.API_HOST || '127.0.0.1';
+app.listen(PORT, HOST, () => {
   console.log(`
     ╔═══════════════════════════════════════╗
     ║    🤖 MARK v0.2 Autonomous Operations ║
     ║           API Server Started          ║
     ╠═══════════════════════════════════════╣
-    ║  Port: ${PORT}                          ║
+    ║  Address: ${HOST}:${PORT}                    ║
     ║  Event Bus: Active                    ║
     ║  Agents: ${agentRuntime.getAgentCount?.() || 'Ready'}                         ║
     ╚═══════════════════════════════════════╝

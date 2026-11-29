@@ -4,6 +4,7 @@
  */
 
 import { getPool } from '../db/postgres';
+import { Event } from './events';
 
 export type IncidentSeverity = 'low' | 'medium' | 'high' | 'critical';
 export type IncidentStatus = 'open' | 'investigating' | 'resolved' | 'escalated';
@@ -73,29 +74,93 @@ export interface Incident {
     response: string;
     modelUsed: string;
   };
+  /** True when this trigger already had a durable incident. */
+  duplicate?: boolean;
 }
 
 /**
  * Incident Store: Persistent storage and retrieval
  */
 export class IncidentStore {
+  async recordEvent(event: Event): Promise<void> {
+    await getPool().query(`
+      INSERT INTO event_log (id, timestamp, source, type, severity, correlation_id, data)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ON CONFLICT (id) DO NOTHING
+    `, [event.id, event.timestamp, event.source, event.type, event.severity, event.correlationId ?? null, JSON.stringify(event.data)]);
+  }
+
+  async startEvent(eventId: string): Promise<boolean> {
+    const result = await getPool().query(`
+      UPDATE event_log SET processing_status = 'processing', attempts = attempts + 1,
+        processing_started_at = NOW(), last_error = NULL
+      WHERE id = $1 AND processing_status IN ('pending', 'retry') AND attempts < 5
+      RETURNING id
+    `, [eventId]);
+    return result.rowCount === 1;
+  }
+
+  async finishEvent(eventId: string): Promise<void> {
+    await getPool().query(`
+      UPDATE event_log SET processing_status = 'processed', processed_at = NOW(),
+        processing_started_at = NULL, last_error = NULL WHERE id = $1
+    `, [eventId]);
+  }
+
+  async retryEvent(eventId: string, error: unknown): Promise<void> {
+    const detail = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+    await getPool().query(`
+      UPDATE event_log SET processing_status = CASE WHEN attempts >= 5 THEN 'dead' ELSE 'retry' END,
+        last_error = $2, processing_started_at = NULL WHERE id = $1
+    `, [eventId, detail]);
+  }
+
+  async getPendingEvents(limit = 25): Promise<Event[]> {
+    const result = await getPool().query(`
+      SELECT id, timestamp, source, type, severity, correlation_id, data FROM event_log
+      WHERE processing_status IN ('pending', 'retry') AND attempts < 5
+      ORDER BY timestamp ASC LIMIT $1
+    `, [limit]);
+    return result.rows.map(row => ({
+      id: row.id, timestamp: row.timestamp, source: row.source, type: row.type,
+      severity: row.severity, correlationId: row.correlation_id, data: row.data,
+    } as Event));
+  }
+
+  async recoverInterruptedEvents(): Promise<void> {
+    await getPool().query(`
+      UPDATE event_log SET processing_status = 'retry', last_error = 'Worker restarted during processing',
+        processing_started_at = NULL WHERE processing_status = 'processing'
+    `);
+  }
+
   async createIncident(incident: Omit<Incident, 'id' | 'createdAt' | 'updatedAt' | 'actions'>): Promise<Incident> {
     const pool = getPool();
     const id = `INC-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
     const now = new Date();
 
-    await pool.query(`
+    const inserted = await pool.query(`
       INSERT INTO incidents (
         id, created_at, updated_at, title, description, severity, status,
         trigger_event, trigger_event_id, correlation_id, assigned_agent,
         tags, context
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      ON CONFLICT (trigger_event_id) DO NOTHING
+      RETURNING id
     `, [
       id, now, now, incident.title, incident.description, incident.severity,
       incident.status, incident.triggerEvent, incident.triggerEventId,
       incident.correlationId, incident.assignedAgent,
       JSON.stringify(incident.tags), JSON.stringify(incident.context),
     ]);
+
+    if (inserted.rowCount === 0) {
+      const existing = await pool.query('SELECT id FROM incidents WHERE trigger_event_id = $1', [incident.triggerEventId]);
+      if (!existing.rows[0]) throw new Error('Incident deduplication conflict could not be resolved');
+      const durableIncident = await this.getIncident(existing.rows[0].id);
+      if (!durableIncident) throw new Error('Existing incident disappeared during deduplication');
+      return { ...durableIncident, duplicate: true };
+    }
 
     return {
       id,

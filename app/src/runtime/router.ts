@@ -58,8 +58,8 @@ export const executeLocal = async (intent: NonNullable<LocalIntent>): Promise<st
     }
     case 'memory': {
       // Instant RAG fallback (no LLM)
-      const { retrieveContext } = await import('../rags');
-      const results = await retrieveContext(intent.query, 3, undefined, 0.3);
+      const { retrieveContext } = await import('../rags.js');
+      const results = await retrieveContext(intent.query, 3);
       return results ? `📚 Found: ${results}` : "📭 No matching notes found.";
     }
     default: return null as any;

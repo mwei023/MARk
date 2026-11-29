@@ -54,10 +54,11 @@ export abstract class Agent {
     }
 
     // Check policies
+    const readOnlyTools = new Set(['fetch_logs', 'fetch_diff', 'check_commit', 'suggest_fix']);
     const policyContext: PolicyContext = {
       agentName: this.name,
       action: toolName,
-      risk: 'medium', // Default; override in subclass
+      risk: readOnlyTools.has(toolName) ? 'low' : 'medium',
       ...context,
     };
 
@@ -140,6 +141,10 @@ export abstract class Agent {
   getName(): string {
     return this.name;
   }
+
+  async handleCommand(command: string): Promise<string | undefined> {
+    return command.toLowerCase().includes('git') ? `GitHub Agent: ${command} requires a repository-scoped operation.` : undefined;
+  }
 }
 
 /**
@@ -163,6 +168,16 @@ export class AgentRuntime {
     return this.agents.length;
   }
 
+  async handleCommand(event: import('./events').Event, _capabilities?: unknown): Promise<string | undefined> {
+    const commandValue = (event.data as Record<string, unknown>).command;
+    const command = typeof commandValue === 'string' ? commandValue : '';
+    for (const agent of this.agents) {
+      const response = await agent.handleCommand(command);
+      if (response) return response;
+    }
+    return undefined;
+  }
+
   /**
    * Route an event to the appropriate agent
    */
@@ -178,6 +193,7 @@ export class AgentRuntime {
       await handler.handle(event);
     } catch (error) {
       console.error(`[AgentRuntime] Error in agent ${handler.getName()}:`, error);
+      throw error;
     }
   }
 
