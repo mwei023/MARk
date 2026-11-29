@@ -140,7 +140,10 @@ export class GitAgent extends Agent {
     const types = [
       'github.workflow.failed',
       'github.workflow.completed',
-      'github.push',
+      'github.pull_request.opened',
+      'github.pull_request.updated',
+      'github.pull_request.closed',
+      'github.pull_request.merged',
       'ci.test.failed',
       'ci.build.failed',
       'ci.lint.failed',
@@ -160,6 +163,39 @@ export class GitAgent extends Agent {
     if (!repository) {
       throw new Error(`Repository is not allowlisted: ${data.repository}`);
     }
+
+    const proposalId = this.proposalIdFromBranch(data.branch);
+    const lifecycleEvent = event.type === 'github.workflow.completed' ||
+      event.type === 'github.pull_request.opened' || event.type === 'github.pull_request.updated' ||
+      event.type === 'github.pull_request.closed' || event.type === 'github.pull_request.merged' ||
+      (event.type === 'github.workflow.failed' && Boolean(proposalId));
+    if (event.type === 'github.workflow.failed' && !proposalId && typeof data.commit === 'string') {
+      const mergedProposal = await incidentStore.findApprovalByMergeCommit(repository.fullName, data.commit);
+      if (mergedProposal) {
+        await this.handleProposalLifecycle(event, mergedProposal, repository.fullName);
+        return;
+      }
+    }
+    if (lifecycleEvent) {
+      let request = proposalId ? await incidentStore.getApprovalRequest(proposalId) : null;
+      if (!request && (event.type === 'github.workflow.completed' || event.type === 'github.workflow.failed') && typeof data.commit === 'string') {
+        request = await incidentStore.findApprovalByMergeCommit(repository.fullName, data.commit);
+      }
+      if (!request || !['approved', 'completed', 'failed'].includes(request.status)) {
+        console.log(`[GitAgent] No approved repair proposal matches ${event.type}; no new incident created.`);
+        return;
+      }
+      const proposal = request.payload as Record<string, any>;
+      if (`${proposal.owner}/${proposal.repository}`.toLowerCase() !== repository.fullName.toLowerCase()) {
+        console.warn(`[GitAgent] Repair proposal ${request.id} repository did not match the webhook allowlist.`);
+        return;
+      }
+      await this.handleProposalLifecycle(event, request, repository.fullName);
+      return;
+    }
+
+    // Successful workflows and ordinary pushes are context, not failures to investigate.
+    if (event.type === 'github.workflow.completed' || event.type.startsWith('github.pull_request.')) return;
 
     // Create incident for tracking
     const incident = await incidentStore.createIncident({
@@ -358,6 +394,80 @@ export class GitAgent extends Agent {
         timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
         result: 'failure', details: error instanceof Error ? error.message.slice(0, 500) : 'Could not prepare a safe fix proposal',
       });
+    }
+  }
+
+  private proposalIdFromBranch(branch: unknown): string | undefined {
+    if (typeof branch !== 'string') return undefined;
+    const match = branch.match(/^mark-fix-(APR-[0-9a-f-]{36})$/i);
+    return match?.[1];
+  }
+
+  private async handleProposalLifecycle(event: Event, request: import('../core/incident').ApprovalRequest, repository: string): Promise<void> {
+    const data = event.data as Record<string, any>;
+    const previous = request.outcome ?? {};
+    const previousPullRequest = (previous.pullRequest && typeof previous.pullRequest === 'object' ? previous.pullRequest : {}) as Record<string, any>;
+
+    if (event.type.startsWith('github.pull_request.')) {
+      const state = event.type === 'github.pull_request.merged' ? 'merged' :
+        event.type === 'github.pull_request.closed' ? 'closed' : 'open';
+      const pullRequest = {
+        ...previousPullRequest,
+        number: data.prNumber ?? previousPullRequest.number,
+        url: data.url ?? previousPullRequest.url,
+        branch: data.branch ?? previousPullRequest.branch,
+        base: data.baseBranch ?? previousPullRequest.base,
+        title: data.title ?? previousPullRequest.title,
+        headSha: data.headSha ?? previousPullRequest.headSha,
+        mergeCommit: data.mergeCommit ?? previousPullRequest.mergeCommit,
+        draft: data.draft ?? previousPullRequest.draft,
+        merged: event.type === 'github.pull_request.merged' || previousPullRequest.merged === true,
+        state,
+        updatedAt: event.timestamp.toISOString(),
+      };
+      await incidentStore.mergeApprovalOutcome(request.id, { pullRequest });
+      await incidentStore.addAction(request.incidentId, {
+        timestamp: new Date(), agent: this.name, action: `observe_${event.type.split('.').pop()}_pull_request`, tool: 'github_webhook',
+        result: 'success', details: `Repair pull request #${pullRequest.number} is ${state}${pullRequest.mergeCommit ? ` at merge commit ${pullRequest.mergeCommit}` : ''}.`,
+        args: { proposalId: request.id, number: pullRequest.number, branch: pullRequest.branch, base: pullRequest.base },
+      });
+      return;
+    }
+
+    const conclusion = event.type === 'github.workflow.completed' ? 'success' : 'failure';
+    const pullRequest = previousPullRequest;
+    const postMerge = pullRequest.merged === true && Boolean(pullRequest.mergeCommit) &&
+      data.commit === pullRequest.mergeCommit && data.branch === pullRequest.base;
+    const verification = {
+      conclusion,
+      workflowName: data.workflowName,
+      runId: data.runId,
+      runAttempt: data.runAttempt ?? 1,
+      commit: data.commit,
+      branch: data.branch,
+      runCreatedAt: data.runCreatedAt,
+      completedAt: event.timestamp.toISOString(),
+      stage: postMerge ? 'post_merge' : 'pull_request',
+    };
+    await incidentStore.appendApprovalVerification(request.id, verification);
+    await incidentStore.addAction(request.incidentId, {
+      timestamp: new Date(), agent: this.name, action: postMerge ? 'verify_merged_fix' : 'verify_fix_pull_request',
+      tool: 'github_workflow', result: conclusion === 'success' ? 'success' : 'failure',
+      details: `${verification.stage} workflow ${data.workflowName || 'unknown'} ${conclusion} on ${data.branch || 'unknown branch'}${data.runId ? ` (run ${data.runId})` : ''}.`,
+      args: { proposalId: request.id, runId: data.runId, runAttempt: verification.runAttempt, commit: data.commit },
+    });
+
+    if (conclusion === 'failure' && data.runId) {
+      const logResult = await this.executeTool('fetch_logs', { runId: data.runId, repository }, { environment: 'production' });
+      await incidentStore.addAction(request.incidentId, logResult.action);
+    }
+    if (postMerge && conclusion === 'success') {
+      await incidentStore.resolveIncident(request.incidentId, {
+        action: 'merged_fix_verified', success: true,
+        details: `The approved fix merged and workflow ${data.workflowName || 'unknown'} passed on merge commit ${data.commit}.`,
+      });
+    } else if (postMerge && conclusion === 'failure') {
+      await incidentStore.updateStatus(request.incidentId, 'escalated');
     }
   }
 

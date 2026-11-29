@@ -31,6 +31,8 @@ export type EventType =
   // GitHub / Git
   | 'github.push'
   | 'github.pull_request.opened'
+  | 'github.pull_request.updated'
+  | 'github.pull_request.closed'
   | 'github.pull_request.merged'
   | 'github.workflow.started'
   | 'github.workflow.completed'

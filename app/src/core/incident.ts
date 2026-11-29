@@ -258,6 +258,17 @@ export class IncidentStore {
     return result.rows[0] ? this.mapApprovalRequest(result.rows[0]) : null;
   }
 
+  async findApprovalByMergeCommit(repository: string, commit: string): Promise<ApprovalRequest | null> {
+    const result = await getPool().query(`
+      SELECT ar.* FROM approval_requests ar
+      JOIN incidents i ON i.id = ar.incident_id
+      WHERE lower((ar.payload->>'owner') || '/' || (ar.payload->>'repository')) = lower($1)
+        AND ar.outcome->'pullRequest'->>'mergeCommit' = $2
+      ORDER BY ar.created_at DESC LIMIT 1
+    `, [repository, commit]);
+    return result.rows[0] ? this.mapApprovalRequest(result.rows[0]) : null;
+  }
+
   async getPendingApprovalRequests(): Promise<ApprovalRequest[]> {
     const result = await getPool().query("SELECT * FROM approval_requests WHERE status = 'pending' ORDER BY created_at ASC");
     return result.rows.map(row => this.mapApprovalRequest(row));
@@ -284,7 +295,88 @@ export class IncidentStore {
   }
 
   async finishApprovalRequest(id: string, status: 'completed' | 'failed', outcome: Record<string, unknown>): Promise<void> {
-    await getPool().query('UPDATE approval_requests SET status = $2, outcome = $3 WHERE id = $1 AND status = \'approved\'', [id, status, JSON.stringify(outcome)]);
+    await getPool().query(`
+      UPDATE approval_requests SET status = $2, outcome = COALESCE(outcome, '{}'::jsonb) || $3::jsonb
+      WHERE id = $1 AND status = 'approved'
+    `, [id, status, JSON.stringify(outcome)]);
+  }
+
+  async mergeApprovalOutcome(id: string, update: Record<string, unknown>): Promise<void> {
+    await getPool().query(`
+      UPDATE approval_requests SET outcome = COALESCE(outcome, '{}'::jsonb) || $2::jsonb
+      WHERE id = $1
+    `, [id, JSON.stringify(update)]);
+  }
+
+  async appendApprovalVerification(id: string, verification: Record<string, unknown>): Promise<void> {
+    await getPool().query(`
+      UPDATE approval_requests
+      SET outcome = COALESCE(outcome, '{}'::jsonb) || jsonb_build_object(
+        'verification', $2::jsonb,
+        'verificationRuns', COALESCE(outcome->'verificationRuns', '[]'::jsonb) || jsonb_build_array($2::jsonb)
+      )
+      WHERE id = $1
+    `, [id, JSON.stringify(verification)]);
+  }
+
+  async getOutcomeMetrics(): Promise<Record<string, unknown>> {
+    const pool = getPool();
+    const incidents = await pool.query(`
+      WITH diagnosis AS (
+        SELECT incident_id, MIN(timestamp) AS diagnosed_at
+        FROM incident_actions WHERE action = 'classify_failure' GROUP BY incident_id
+      ), human_actions AS (
+        SELECT DISTINCT incident_id FROM incident_actions WHERE agent = 'user'
+      )
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE i.status = 'resolved')::int AS resolved,
+        COUNT(*) FILTER (WHERE i.status = 'escalated')::int AS escalated,
+        COUNT(*) FILTER (WHERE i.resolution->>'success' = 'true')::int AS successful_resolutions,
+        COUNT(*) FILTER (WHERE h.incident_id IS NOT NULL)::int AS human_intervention_incidents,
+        AVG(EXTRACT(EPOCH FROM (e.timestamp - NULLIF(e.data->>'runCreatedAt', '')::timestamptz)))
+          FILTER (WHERE e.type = 'github.workflow.failed' AND e.data->>'runCreatedAt' IS NOT NULL) AS average_detection_seconds,
+        AVG(EXTRACT(EPOCH FROM (d.diagnosed_at - i.created_at))) FILTER (WHERE d.diagnosed_at IS NOT NULL) AS average_diagnosis_seconds
+      FROM incidents i
+      LEFT JOIN event_log e ON e.id = i.trigger_event_id
+      LEFT JOIN diagnosis d ON d.incident_id = i.id
+      LEFT JOIN human_actions h ON h.incident_id = i.id
+    `);
+    const proposals = await pool.query(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE approved IS TRUE)::int AS approved,
+        COUNT(*) FILTER (WHERE status = 'denied')::int AS denied,
+        COUNT(*) FILTER (WHERE outcome->'pullRequest' ? 'number')::int AS pull_requests_created,
+        COUNT(*) FILTER (WHERE outcome->'verification'->>'conclusion' = 'success')::int AS pull_requests_ci_verified,
+        COUNT(*) FILTER (WHERE outcome->'pullRequest'->>'state' = 'merged')::int AS pull_requests_merged
+      FROM approval_requests
+    `);
+    const i = incidents.rows[0];
+    const p = proposals.rows[0];
+    const total = Number(i.total);
+    const resolved = Number(i.resolved);
+    return {
+      incidents: {
+        total,
+        resolved,
+        escalated: Number(i.escalated),
+        successfulResolutions: Number(i.successful_resolutions),
+        resolutionSuccessRate: resolved ? Number(i.successful_resolutions) / resolved : null,
+        averageDetectionSeconds: i.average_detection_seconds === null ? null : Number(i.average_detection_seconds),
+        averageDiagnosisSeconds: i.average_diagnosis_seconds === null ? null : Number(i.average_diagnosis_seconds),
+        humanInterventionRate: total ? Number(i.human_intervention_incidents) / total : null,
+      },
+      fixes: {
+        proposals: Number(p.total),
+        approved: Number(p.approved),
+        denied: Number(p.denied),
+        pullRequestsCreated: Number(p.pull_requests_created),
+        pullRequestsCiVerified: Number(p.pull_requests_ci_verified),
+        pullRequestsMerged: Number(p.pull_requests_merged),
+      },
+      generatedAt: new Date().toISOString(),
+    };
   }
 
   private mapApprovalRequest(row: any): ApprovalRequest {

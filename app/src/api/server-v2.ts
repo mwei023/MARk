@@ -250,7 +250,7 @@ app.post('/api/approvals/:id/decision', async (req, res) => {
 
     try {
       const pullRequest = await createDraftPullRequest(request);
-      await incidentStore.finishApprovalRequest(request.id, 'completed', pullRequest);
+      await incidentStore.finishApprovalRequest(request.id, 'completed', { pullRequest });
       await incidentStore.addAction(request.incidentId, {
         timestamp: new Date(), agent: 'git-agent', action: 'create_draft_pull_request', tool: 'github_api', result: 'success',
         details: `Created draft pull request #${pullRequest.number}: ${pullRequest.url}`,
@@ -259,7 +259,7 @@ app.post('/api/approvals/:id/decision', async (req, res) => {
       return res.status(201).json({ success: true, proposalId: request.id, status: 'completed', pullRequest });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Pull request creation failed';
-      await incidentStore.finishApprovalRequest(request.id, 'failed', { error: message });
+      await incidentStore.finishApprovalRequest(request.id, 'failed', { pullRequestError: message });
       await incidentStore.addAction(request.incidentId, {
         timestamp: new Date(), agent: 'git-agent', action: 'create_draft_pull_request', tool: 'github_api', result: 'failure',
         details: message, args: { proposalId: request.id },
@@ -353,6 +353,14 @@ app.get('/api/status', async (req, res) => {
       status: 'error',
       error: error.message,
     });
+  }
+});
+
+app.get('/api/metrics/outcomes', async (_req, res) => {
+  try {
+    res.json({ success: true, metrics: await incidentStore.getOutcomeMetrics() });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 

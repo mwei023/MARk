@@ -99,13 +99,16 @@ export class GitHubWebhookHandler {
 
   private parsePullRequestEvent(payload: any): Event[] {
     const action = payload.action;
-    const eventType = 
-      action === 'opened' ? 'github.pull_request.opened' :
-      action === 'closed' && payload.pull_request.merged ? 'github.pull_request.merged' :
-      'github.pull_request.opened'; // Default
+    const pullRequest = payload.pull_request;
+    const eventType = action === 'opened' ? 'github.pull_request.opened' :
+      action === 'closed' && pullRequest.merged ? 'github.pull_request.merged' :
+      action === 'closed' ? 'github.pull_request.closed' :
+      ['synchronize', 'reopened', 'ready_for_review', 'converted_to_draft'].includes(action) ? 'github.pull_request.updated' :
+      undefined;
+    if (!eventType) return [];
 
     return [{
-      id: `GH-PR-${payload.pull_request.id}-${Date.now()}`,
+      id: `GH-PR-${pullRequest.id}-${action}-${pullRequest.updated_at || pullRequest.head.sha}`,
       timestamp: new Date(),
       source: 'github',
       type: eventType,
@@ -113,21 +116,30 @@ export class GitHubWebhookHandler {
       correlationId: payload.repository.full_name,
       data: {
         repository: payload.repository.full_name,
-        prNumber: payload.pull_request.number,
-        title: payload.pull_request.title,
-        author: payload.pull_request.user.login,
-        branch: payload.pull_request.head.ref,
+        prNumber: pullRequest.number,
+        title: pullRequest.title,
+        url: pullRequest.html_url,
+        author: pullRequest.user.login,
+        branch: pullRequest.head.ref,
+        headSha: pullRequest.head.sha,
+        baseBranch: pullRequest.base.ref,
+        draft: pullRequest.draft === true,
+        merged: pullRequest.merged === true,
+        mergeCommit: pullRequest.merge_commit_sha,
       },
     }];
   }
 
   private parseWorkflowRunEvent(payload: any): Event[] {
     const conclusion = payload.workflow_run.conclusion;
+    const run = payload.workflow_run;
+    const runAttempt = Number.isInteger(run.run_attempt) ? run.run_attempt : 1;
+    const eventId = `GH-WORKFLOW-${payload.repository.full_name}-${run.id}-attempt-${runAttempt}`;
     
     // Only care about failures and completions
     if (conclusion === 'failure' || conclusion === 'timed_out') {
       const event: GitHubWorkflowFailedEvent = {
-        id: `GH-WORKFLOW-${payload.repository.full_name}-${payload.workflow_run.id}`,
+        id: eventId,
         timestamp: new Date(),
         source: 'github',
         type: 'github.workflow.failed',
@@ -139,6 +151,8 @@ export class GitHubWebhookHandler {
           commit: payload.workflow_run.head_sha,
           branch: payload.workflow_run.head_branch,
           runId: payload.workflow_run.id,
+          runAttempt,
+          runCreatedAt: run.created_at,
           conclusion,
           jobsUrl: payload.workflow_run.jobs_url,
           logsUrl: payload.workflow_run.html_url,
@@ -150,7 +164,7 @@ export class GitHubWebhookHandler {
 
     if (conclusion === 'success') {
       return [{
-        id: `GH-WORKFLOW-${payload.repository.full_name}-${payload.workflow_run.id}`,
+        id: eventId,
         timestamp: new Date(),
         source: 'github',
         type: 'github.workflow.completed',
@@ -162,6 +176,8 @@ export class GitHubWebhookHandler {
           commit: payload.workflow_run.head_sha,
           branch: payload.workflow_run.head_branch,
           runId: payload.workflow_run.id,
+          runAttempt,
+          runCreatedAt: run.created_at,
         },
       }];
     }

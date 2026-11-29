@@ -69,3 +69,10 @@ then request a one-time token with `POST /api/approvals/:id/token`. Decide with
 it never merges the request. The base branch and file versions must still match
 the versions shown during review. Secret-bearing files and known credential
 patterns are rejected.
+
+Once a draft PR is created, MARK correlates its workflow runs and pull-request
+updates to the original incident using the approval ID in the repair branch.
+A merged repair remains under observation until its workflow passes on the
+merge commit; only then does MARK resolve the incident. The local
+`GET /api/metrics/outcomes` endpoint reports measured incident latency,
+resolution, human-intervention, proposal, PR, and verification counts.

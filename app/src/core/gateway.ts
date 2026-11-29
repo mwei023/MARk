@@ -39,6 +39,19 @@ export class Gateway {
           reasoning: 'Known patterns: lint, type errors, missing deps. Try heuristic fixes first.',
         };
 
+      case 'github.workflow.completed':
+      case 'github.pull_request.opened':
+      case 'github.pull_request.updated':
+      case 'github.pull_request.closed':
+      case 'github.pull_request.merged':
+        return {
+          path: 'agent',
+          agent: 'git-agent',
+          needsLLM: false,
+          priority: 'normal',
+          reasoning: 'Track verification and lifecycle events for approved repair pull requests.',
+        };
+
       // GitHub Deployment Failed: DevOps agent investigates + considers rollback
       case 'github.deployment.failed':
         return {
