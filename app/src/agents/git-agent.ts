@@ -197,8 +197,9 @@ export class GitAgent extends Agent {
     // Successful workflows and ordinary pushes are context, not failures to investigate.
     if (event.type === 'github.workflow.completed' || event.type.startsWith('github.pull_request.')) return;
 
-    // Create incident for tracking
-    const incident = await incidentStore.createIncident({
+    // Manual re-investigation reuses its durable incident and trigger payload.
+    const manualIncidentId = typeof data.manualInvestigationIncidentId === 'string' ? data.manualInvestigationIncidentId : undefined;
+    const incident = manualIncidentId ? await incidentStore.getIncident(manualIncidentId) : await incidentStore.createIncident({
       title: `Build failed: ${repository.fullName}`,
       description: data.failureMessage || 'GitHub workflow failed',
       severity: event.severity === 'critical' ? 'critical' : 'medium',
@@ -216,6 +217,7 @@ export class GitAgent extends Agent {
         workflowName: data.workflowName,
       },
     });
+    if (!incident) throw new Error(`Incident not found for manual investigation: ${manualIncidentId}`);
 
     if (incident.duplicate && incident.actions.some(action => action.action === 'execute_fetch_logs' && action.result === 'success')) {
       console.log(`[GitAgent] Duplicate delivery for ${incident.id}; completed investigation retained`);
@@ -226,6 +228,10 @@ export class GitAgent extends Agent {
     console.log(`[GitAgent] Created incident ${incident.id}`);
 
     try {
+      if (manualIncidentId) await incidentStore.addAction(incident.id, {
+        timestamp: new Date(), agent: 'user', action: 'request_investigation', tool: 'local_workbench',
+        result: 'success', details: 'Manual investigation requested from the local incident workbench.',
+      });
       // Step 1: Gather information
       console.log('[GitAgent] Step 1: Gathering information...');
       
@@ -362,6 +368,7 @@ export class GitAgent extends Agent {
   }
 
   private async createAutomaticProposal(incidentId: string, repository: { owner: string; name: string; defaultBranch: string }, branch: unknown, failureType: string): Promise<void> {
+    if (await incidentStore.hasApprovalForIncident(incidentId)) return;
     const baseBranch = typeof branch === 'string' && branch ? branch : repository.defaultBranch;
     try {
       const payload = await prepareAlsaWorkflowFix(repository.owner, repository.name, baseBranch);
