@@ -35,7 +35,7 @@ async function githubRequest(path: string, method = 'GET', body?: Record<string,
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(20_000),
   });
-  const data = await response.json().catch(() => ({}));
+  const data: any = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = typeof data.message === 'string' ? data.message.slice(0, 240) : 'GitHub API request failed';
     throw new Error(`GitHub API ${response.status}: ${message}`);
