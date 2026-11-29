@@ -92,6 +92,8 @@ export interface GitHubWorkflowFailedEvent extends BaseEvent {
     commit: string;
     branch: string;
     runId: string;
+    runAttempt?: number;
+    runCreatedAt?: string;
     conclusion: string; // 'failure', 'timed_out', etc
     jobsUrl: string;
     logsUrl?: string;
