@@ -56,6 +56,12 @@ function pathInRepo(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 
+function isValidBranchName(value: string): boolean {
+  return value.length > 0 && value.length <= 240 && /^[A-Za-z0-9._/-]+$/.test(value) &&
+    !value.startsWith('/') && !value.endsWith('/') && !value.includes('//') &&
+    value.split('/').every(part => part !== '.' && part !== '..' && !part.startsWith('.'));
+}
+
 function containsSecretMaterial(value: string): boolean {
   return /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~+/-]{24,}/i.test(value);
 }
@@ -74,7 +80,7 @@ async function readFile(owner: string, repository: string, filePath: string, ref
 function parseProposal(request: ApprovalRequest): PullRequestProposal {
   const value = request.payload as unknown as PullRequestProposal;
   if (!value || !/^[A-Za-z0-9_.-]+$/.test(value.owner) || !/^[A-Za-z0-9_.-]+$/.test(value.repository) ||
-      !/^[A-Za-z0-9_.-]+$/.test(value.baseBranch) || !/^[a-f0-9]{40}$/i.test(value.baseSha) ||
+      !isValidBranchName(value.baseBranch) || !/^[a-f0-9]{40}$/i.test(value.baseSha) ||
       !Array.isArray(value.files) || value.files.length < 1 || value.files.length > 5) {
     throw new Error('Stored pull request proposal is invalid');
   }
@@ -143,7 +149,7 @@ export async function preparePullRequestProposal(input: {
   body: string;
   files: Array<{ path: string; content: string }>;
 }): Promise<{ payload: PullRequestProposal; before: Array<{ path: string; content: string }> }> {
-  if (!/^[A-Za-z0-9_.-]+$/.test(input.owner) || !/^[A-Za-z0-9_.-]+$/.test(input.repository) || !/^[A-Za-z0-9_.-]+$/.test(input.baseBranch)) {
+  if (!/^[A-Za-z0-9_.-]+$/.test(input.owner) || !/^[A-Za-z0-9_.-]+$/.test(input.repository) || !isValidBranchName(input.baseBranch)) {
     throw new Error('Invalid repository or base branch');
   }
   if (!Array.isArray(input.files) || input.files.length < 1 || input.files.length > 5) throw new Error('A proposal must update between 1 and 5 existing files');
@@ -187,5 +193,46 @@ export async function preparePullRequestProposal(input: {
       files,
     },
     before,
+  };
+}
+
+/** Build the narrowly scoped CI patch for the verified missing ALSA header signature. */
+export async function prepareAlsaWorkflowFix(owner: string, repository: string, baseBranch: string): Promise<PullRequestProposal | null> {
+  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repository) || !isValidBranchName(baseBranch)) return null;
+  const repoPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`;
+  const ref = await githubRequestAllowNotFound(`${repoPath}/git/ref/heads/${encodeURIComponent(baseBranch)}`);
+  const baseSha = ref?.body.object?.sha;
+  if (typeof baseSha !== 'string' || !/^[a-f0-9]{40}$/i.test(baseSha)) return null;
+
+  const workflowPath = '.github/workflows/ci.yml';
+  let current: { sha: string; content: string };
+  try {
+    current = await readFile(owner, repository, workflowPath, baseSha);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('GitHub API 404:')) return null;
+    throw error;
+  }
+  if (containsSecretMaterial(current.content) || !/^\s*runs-on:\s*ubuntu-[^\r\n]+/m.test(current.content) ||
+      current.content.includes('libasound2-dev')) return null;
+
+  const installStep = (indent: string): string => [
+    `${indent}- name: Install ALSA headers for native dependencies`,
+    `${indent}  run: |`,
+    `${indent}    sudo apt-get update`,
+    `${indent}    sudo apt-get install --yes libasound2-dev`,
+  ].join('\n');
+  const npmInstallStep = /^(\s*)-\s+run:\s*npm ci\s*$/m;
+  if (!npmInstallStep.test(current.content)) return null;
+  const updatedContent = current.content.replace(npmInstallStep, (line, indent: string) => `${installStep(indent)}\n${line}`);
+  if (updatedContent === current.content) return null;
+
+  return {
+    owner,
+    repository,
+    baseBranch,
+    baseSha,
+    title: 'Install ALSA headers before native dependency installation',
+    body: 'The CI logs show the native speaker dependency cannot compile because alsa/asoundlib.h is missing. This change installs the Ubuntu development headers before npm ci.',
+    files: [{ path: workflowPath, content: updatedContent, expectedSha: current.sha }],
   };
 }

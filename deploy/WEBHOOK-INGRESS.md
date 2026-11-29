@@ -60,7 +60,10 @@ a pending approval. The returned HMAC-signed `approvalToken` expires after 15
 minutes and is one-time. Set `MARK_APPROVAL_SECRET` to a random value of at
 least 32 bytes; `JWT_SECRET` is used only as a fallback.
 
-List pending requests with `GET /api/approvals`. Decide with
+MARK can prepare a rule-based ALSA CI patch when the verified compiler error
+matches and the failing branch has a compatible Ubuntu workflow. This only
+creates a pending proposal. List pending requests with `GET /api/approvals`,
+then request a one-time token with `POST /api/approvals/:id/token`. Decide with
 `POST /api/approvals/:id/decision`, passing the token and `approved: true` or
 `false`. Approval creates a draft pull request from the reviewed file contents;
 it never merges the request. The base branch and file versions must still match

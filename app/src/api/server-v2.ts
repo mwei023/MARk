@@ -212,6 +212,25 @@ app.get('/api/approvals', async (_req, res) => {
   }
 });
 
+app.post('/api/approvals/:id/token', async (req, res) => {
+  try {
+    const approval = await incidentStore.getApprovalRequest(req.params.id);
+    if (!approval) return res.status(404).json({ success: false, error: 'Approval request not found' });
+    if (approval.status !== 'pending') return res.status(409).json({ success: false, error: 'Approval request is no longer pending' });
+    const issued = issueApprovalToken(approval.id);
+    if (!await incidentStore.setApprovalToken(approval.id, issued.tokenHash, issued.expiresAt)) {
+      return res.status(409).json({ success: false, error: 'Approval request changed while issuing its token' });
+    }
+    await incidentStore.addAction(approval.incidentId, {
+      timestamp: new Date(), agent: 'user', action: 'issue_approval_token', tool: 'approval_request', result: 'success',
+      details: `Issued a one-time approval token for proposal ${approval.id}; expires at ${issued.expiresAt.toISOString()}.`,
+    });
+    res.json({ success: true, proposalId: approval.id, approvalToken: issued.token, expiresAt: issued.expiresAt });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 app.post('/api/approvals/:id/decision', async (req, res) => {
   const approved = req.body?.approved;
   if (typeof approved !== 'boolean') return res.status(400).json({ success: false, error: 'approved must be a boolean' });

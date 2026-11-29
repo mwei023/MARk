@@ -242,8 +242,8 @@ export class IncidentStore {
     action: string;
     reason: string;
     payload: Record<string, unknown>;
-    tokenHash: string;
-    tokenExpiresAt: Date;
+    tokenHash: string | null;
+    tokenExpiresAt: Date | null;
   }): Promise<ApprovalRequest> {
     const result = await getPool().query(`
       INSERT INTO approval_requests (id, incident_id, action, reason, payload, token_hash, token_expires_at)
@@ -261,6 +261,15 @@ export class IncidentStore {
   async getPendingApprovalRequests(): Promise<ApprovalRequest[]> {
     const result = await getPool().query("SELECT * FROM approval_requests WHERE status = 'pending' ORDER BY created_at ASC");
     return result.rows.map(row => this.mapApprovalRequest(row));
+  }
+
+  async setApprovalToken(id: string, tokenHash: string, tokenExpiresAt: Date): Promise<boolean> {
+    const result = await getPool().query(`
+      UPDATE approval_requests SET token_hash = $2, token_expires_at = $3
+      WHERE id = $1 AND status = 'pending' AND approved IS NULL
+      RETURNING id
+    `, [id, tokenHash, tokenExpiresAt]);
+    return result.rowCount === 1;
   }
 
   async decideApprovalRequest(id: string, tokenHash: string, approved: boolean): Promise<ApprovalRequest | null> {

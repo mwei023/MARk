@@ -10,6 +10,8 @@ import { eventBus } from '../core/event-bus';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { repositoryRegistry } from '../repositories/registry';
+import { randomUUID } from 'node:crypto';
+import { prepareAlsaWorkflowFix } from './github-pull-request';
 
 const execFilePromise = promisify(execFile);
 
@@ -17,6 +19,7 @@ interface DiagnosisRule {
   failureType: string;
   matches: string[];
   suggestion: string;
+  proposalKind?: 'alsa_ci_dependency';
 }
 
 const defaultDiagnosisRules: DiagnosisRule[] = [
@@ -24,6 +27,7 @@ const defaultDiagnosisRules: DiagnosisRule[] = [
     failureType: 'MISSING_SYSTEM_LIBRARY',
     matches: ['fatal error:', 'no such file or directory', 'asoundlib.h'],
     suggestion: 'Install the OS development package that provides ALSA headers (libasound2-dev on Debian or Ubuntu) before running npm ci.',
+    proposalKind: 'alsa_ci_dependency',
   },
   {
     failureType: 'MISSING_DEPENDENCY',
@@ -227,8 +231,12 @@ export class GitAgent extends Agent {
 
       await incidentStore.addAction(incident.id, fixResult.action);
 
-      // Fixes are proposals only until approval and PR creation are wired.
-      console.log(`[GitAgent] Failure requires manual investigation`);
+      if (diagnosis.proposalKind === 'alsa_ci_dependency') {
+        await this.createAutomaticProposal(incident.id, repository, data.branch, diagnosis.failureType);
+      }
+
+      // Any prepared PR remains pending until an explicit one-time approval.
+      console.log('[GitAgent] Investigation completed; repository changes remain approval-gated.');
       await incidentStore.updateStatus(incident.id, 'open');
         
         // Emit event for escalation
@@ -262,7 +270,7 @@ export class GitAgent extends Agent {
     }
   }
 
-  private classifyFailure(logs: string): { failureType: string; rule: string; suggestion: string } {
+  private classifyFailure(logs: string): { failureType: string; rule: string; suggestion: string; proposalKind?: DiagnosisRule['proposalKind'] } {
     const lower = logs.toLowerCase();
 
     for (const rule of this.getDiagnosisRules()) {
@@ -271,6 +279,7 @@ export class GitAgent extends Agent {
           failureType: rule.failureType,
           rule: rule.failureType,
           suggestion: rule.suggestion,
+          proposalKind: rule.proposalKind,
         };
       }
     }
@@ -313,6 +322,42 @@ export class GitAgent extends Agent {
     } catch (error) {
       console.warn(`[GitAgent] Ignoring invalid MARK_DIAGNOSIS_RULES: ${error instanceof Error ? error.message : String(error)}`);
       return defaultDiagnosisRules;
+    }
+  }
+
+  private async createAutomaticProposal(incidentId: string, repository: { owner: string; name: string; defaultBranch: string }, branch: unknown, failureType: string): Promise<void> {
+    const baseBranch = typeof branch === 'string' && branch ? branch : repository.defaultBranch;
+    try {
+      const payload = await prepareAlsaWorkflowFix(repository.owner, repository.name, baseBranch);
+      if (!payload) {
+        await incidentStore.addAction(incidentId, {
+          timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
+          result: 'success', details: 'No safe ALSA CI patch matched the current base branch; no approval request was created.',
+        });
+        return;
+      }
+
+      const id = `APR-${randomUUID()}`;
+      const request = await incidentStore.createApprovalRequest({
+        id,
+        incidentId,
+        action: payload.title,
+        reason: `${payload.body} Diagnosed as ${failureType}; base ${payload.baseBranch} at ${payload.baseSha}.`,
+        payload: payload as unknown as Record<string, unknown>,
+        tokenHash: null,
+        tokenExpiresAt: null,
+      });
+      await incidentStore.addAction(incidentId, {
+        timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
+        result: 'success',
+        details: `Prepared draft PR proposal ${request.id} for ${payload.baseBranch}; explicit approval is required before any GitHub write.`,
+        args: { proposalId: request.id, title: payload.title, files: payload.files.map(file => file.path) },
+      });
+    } catch (error) {
+      await incidentStore.addAction(incidentId, {
+        timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
+        result: 'failure', details: error instanceof Error ? error.message.slice(0, 500) : 'Could not prepare a safe fix proposal',
+      });
     }
   }
 
