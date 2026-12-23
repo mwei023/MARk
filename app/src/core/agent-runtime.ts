@@ -178,6 +178,7 @@ export class AgentRuntime {
       await handler.handle(event);
     } catch (error) {
       console.error(`[AgentRuntime] Error in agent ${handler.getName()}:`, error);
+      throw error;
     }
   }
 

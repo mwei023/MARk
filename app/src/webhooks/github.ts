@@ -4,6 +4,7 @@
  */
 
 import { Request, Response } from 'express';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { EventBus } from '../core/event-bus';
 import { Event, GitHubWorkflowFailedEvent } from '../core/events';
 
@@ -17,11 +18,14 @@ export class GitHubWebhookHandler {
     return async (req: Request, res: Response) => {
       // GitHub sends event type in header
       const eventType = req.headers['x-github-event'] as string;
-      const signature = req.headers['x-hub-signature-256'] as string;
+      const signature = req.headers['x-hub-signature-256'];
+      const secret = process.env.GITHUB_WEBHOOK_SECRET;
+      const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+      if (!secret || typeof signature !== 'string' || !rawBody || !this.verifyGitHubSignature(rawBody, signature, secret)) {
+        return res.status(401).json({ error: 'Invalid webhook signature' });
+      }
 
-      // In production: verify signature
-      // const isValid = this.verifyGitHubSignature(req.body, signature);
-      // if (!isValid) return res.status(401).send('Unauthorized');
+      if (!eventType) return res.status(400).json({ error: 'Missing GitHub event type' });
 
       const payload = req.body;
 
@@ -124,7 +128,7 @@ export class GitHubWebhookHandler {
           workflowName: payload.workflow.name,
           commit: payload.workflow_run.head_sha,
           branch: payload.workflow_run.head_branch,
-          runId: payload.workflow_run.id,
+          runId: String(payload.workflow_run.id),
           conclusion,
           jobsUrl: payload.workflow_run.jobs_url,
           logsUrl: payload.workflow_run.html_url,
@@ -147,7 +151,7 @@ export class GitHubWebhookHandler {
           workflowName: payload.workflow.name,
           commit: payload.workflow_run.head_sha,
           branch: payload.workflow_run.head_branch,
-          runId: payload.workflow_run.id,
+          runId: String(payload.workflow_run.id),
         },
       }];
     }
@@ -218,9 +222,10 @@ export class GitHubWebhookHandler {
     return [];
   }
 
-  private verifyGitHubSignature(body: any, signature: string): boolean {
-    // TODO: Implement HMAC verification with webhook secret
-    // For now: accept all
-    return true;
+  private verifyGitHubSignature(body: Buffer, signature: string, secret: string): boolean {
+    if (!/^sha256=[0-9a-f]{64}$/i.test(signature)) return false;
+    const expected = Buffer.from(`sha256=${createHmac('sha256', secret).update(body).digest('hex')}`, 'ascii');
+    const provided = Buffer.from(signature, 'ascii');
+    return expected.length === provided.length && timingSafeEqual(expected, provided);
   }
 }

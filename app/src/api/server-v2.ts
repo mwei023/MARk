@@ -22,7 +22,13 @@ import { GitHubWebhookHandler } from '../webhooks/github';
 dotenv.config({ path: '.env' });
 
 const app = express();
-app.use(express.json());
+// GitHub signatures cover the exact request bytes, so retain them before JSON parsing.
+app.use(express.json({
+  limit: '1mb',
+  verify: (req, _res, buffer) => {
+    (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buffer);
+  },
+}));
 
 // ─────────────────────────────────────────────────────────────
 // Setup Agents
@@ -216,7 +222,7 @@ app.get('/api/status', async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 // Start Server
 // ─────────────────────────────────────────────────────────────
-const PORT = process.env.API_PORT || 3001;
+const PORT = Number(process.env.API_PORT || 3001);
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`
     ╔═══════════════════════════════════════╗

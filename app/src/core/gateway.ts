@@ -94,7 +94,7 @@ export class Gateway {
   }
 
   private routeUserCommand(event: Event): RoutingDecision {
-    if (!event.data.command) {
+    if (event.type !== 'user.command.received' || !event.data.command) {
       return {
         path: 'escalate',
         needsLLM: false,

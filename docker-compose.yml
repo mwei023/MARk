@@ -8,7 +8,6 @@ services:
   # Vector Database
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: jarvis-db
     environment:
       POSTGRES_USER: mwei
       POSTGRES_PASSWORD: ${DB_PASSWORD}
@@ -17,10 +16,10 @@ services:
       - "5433:5432"
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
-      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./app/Scripts/schema-v2.sql:/docker-entrypoint-initdb.d/10-schema-v2.sql:ro
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U jarvis"]
+      test: ["CMD-SHELL", "pg_isready -U mwei -d jarvis_memory"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -28,7 +27,6 @@ services:
   # Redis for caching/real-time events (optional but recommended)
   redis:
     image: redis:7-alpine
-    container_name: jarvis-cache
     ports:
       - "6379:6379"
     volumes:
@@ -40,20 +38,17 @@ services:
     build: 
       context: ./app
       dockerfile: Dockerfile
-    container_name: jarvis-api
     ports:
-      - "3000:3000"
+      - "3011:3001"
     environment:
       - NODE_ENV=development
-      - OLLAMA_HOST=http://host.docker.internal:11434  # Special for Docker Desktop
-      - DATABASE_URL=postgres://jarvis:${DB_PASSWORD}@postgres:5432/jarvis_memory
+      - API_PORT=3001
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:?Set GITHUB_WEBHOOK_SECRET before starting the API}
+      - DATABASE_URL=postgres://mwei:${DB_PASSWORD}@postgres:5432/jarvis_memory
       - REDIS_URL=redis://redis:6379
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_started
-    volumes:
-      - ./app:/usr/src/app
-      - /usr/src/app/node_modules
     command: npm run dev
