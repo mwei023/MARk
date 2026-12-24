@@ -46,6 +46,8 @@ services:
       - API_HOST=0.0.0.0
       - MARK_API_TOKEN=${MARK_API_TOKEN:?Set MARK_API_TOKEN in app/.env}
       - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:?Set GITHUB_WEBHOOK_SECRET in app/.env}
+      - MARK_REPOSITORIES=${MARK_REPOSITORIES:?Set MARK_REPOSITORIES in app/.env}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       - OLLAMA_HOST=http://host.docker.internal:11434  # Special for Docker Desktop
       - DATABASE_URL=postgres://mwei:${DB_PASSWORD}@postgres:5432/jarvis_memory
       - REDIS_URL=redis://redis:6379
@@ -55,6 +57,7 @@ services:
       redis:
         condition: service_started
     volumes:
+      - .:/workspace:ro
       - ./app:/usr/src/app
       - /usr/src/app/node_modules
     command: npm run dev
