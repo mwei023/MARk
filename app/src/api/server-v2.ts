@@ -18,6 +18,7 @@ import { incidentStore } from '../core/incident';
 import { gateway } from '../core/gateway';
 import { GitAgent } from '../agents/git-agent';
 import { GitHubWebhookHandler } from '../webhooks/github';
+import { requireApiToken } from './auth';
 
 dotenv.config({ path: '.env' });
 
@@ -73,7 +74,7 @@ app.post('/webhooks/github', githubHandler.handler());
 /**
  * GET /api/incidents - List all open incidents
  */
-app.get('/api/incidents', async (req, res) => {
+app.get('/api/incidents', requireApiToken, async (req, res) => {
   try {
     const incidents = await incidentStore.getOpenIncidents();
     res.json({
@@ -92,9 +93,9 @@ app.get('/api/incidents', async (req, res) => {
 /**
  * GET /api/incidents/:id - Get incident details
  */
-app.get('/api/incidents/:id', async (req, res) => {
+app.get('/api/incidents/:id', requireApiToken, async (req, res) => {
   try {
-    const incident = await incidentStore.getIncident(req.params.id);
+    const incident = await incidentStore.getIncident(String(req.params.id));
     if (!incident) {
       return res.status(404).json({
         success: false,
@@ -116,7 +117,7 @@ app.get('/api/incidents/:id', async (req, res) => {
 /**
  * POST /api/approve - Grant approval for an action
  */
-app.post('/api/approve', async (req, res) => {
+app.post('/api/approve', requireApiToken, async (req, res) => {
   try {
     const { incidentId, approved } = req.body;
     
@@ -148,7 +149,7 @@ app.post('/api/approve', async (req, res) => {
 /**
  * POST /api/command - Emit a user command
  */
-app.post('/api/command', async (req, res) => {
+app.post('/api/command', requireApiToken, async (req, res) => {
   try {
     const { command, userId = 'unknown', source = 'api' } = req.body;
     
@@ -202,7 +203,7 @@ app.get('/api/health', (req, res) => {
 /**
  * GET /api/status - System status
  */
-app.get('/api/status', async (req, res) => {
+app.get('/api/status', requireApiToken, async (req, res) => {
   try {
     const incidents = await incidentStore.getOpenIncidents();
     res.json({

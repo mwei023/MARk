@@ -44,6 +44,7 @@ services:
       - NODE_ENV=development
       - API_PORT=3001
       - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:?Set GITHUB_WEBHOOK_SECRET before starting the API}
+      - MARK_API_TOKEN=${MARK_API_TOKEN:-}
       - DATABASE_URL=postgres://mwei:${DB_PASSWORD}@postgres:5432/jarvis_memory
       - REDIS_URL=redis://redis:6379
     depends_on:
