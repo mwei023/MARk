@@ -5,10 +5,13 @@ WORKDIR /usr/src/app
 RUN apk add --no-cache python3 make g++ alsa-lib-dev
 
 COPY package.json ./
-RUN npm install
+COPY package-lock.json ./
+RUN npm ci
 
 COPY tsconfig.json ./
 COPY src ./src
+COPY public ./public
+COPY Scripts ./Scripts
 
 ENV NODE_ENV=production
 EXPOSE 3001

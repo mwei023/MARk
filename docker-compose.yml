@@ -8,15 +8,14 @@ services:
   # Vector Database
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: mark-postgres
     environment:
       POSTGRES_USER: mwei
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in app/.env}
       POSTGRES_DB: jarvis_memory
     ports:
-      - "5433:5432"
+      - "5440:5432"
     volumes:
-      - mark-postgres:/var/lib/postgresql/data
+      - consolidated-postgres:/var/lib/postgresql/data
       - ./app/Scripts/schema-v2.sql:/docker-entrypoint-initdb.d/10-mark-schema.sql:ro
     restart: unless-stopped
     healthcheck:
@@ -28,11 +27,10 @@ services:
   # Redis for caching/real-time events (optional but recommended)
   redis:
     image: redis:7-alpine
-    container_name: jarvis-cache
     ports:
-      - "6379:6379"
+      - "6381:6379"
     volumes:
-      - ./data/redis:/data
+      - ./data/consolidated-redis:/data
     restart: unless-stopped
 
   # Your API (to be built)
@@ -40,14 +38,14 @@ services:
     build: 
       context: ./app
       dockerfile: Dockerfile
-    container_name: jarvis-api
     ports:
-      - "127.0.0.1:3010:3000"
+      - "127.0.0.1:3011:3000"
     environment:
       - NODE_ENV=development
       - API_PORT=3000
       - API_HOST=0.0.0.0
-      - MARK_API_TOKEN=${MARK_API_TOKEN:-}
+      - MARK_API_TOKEN=${MARK_API_TOKEN:?Set MARK_API_TOKEN in app/.env}
+      - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET:?Set GITHUB_WEBHOOK_SECRET in app/.env}
       - OLLAMA_HOST=http://host.docker.internal:11434  # Special for Docker Desktop
       - DATABASE_URL=postgres://mwei:${DB_PASSWORD}@postgres:5432/jarvis_memory
       - REDIS_URL=redis://redis:6379
@@ -62,4 +60,4 @@ services:
     command: npm run dev
 
 volumes:
-  mark-postgres:
+  consolidated-postgres:
