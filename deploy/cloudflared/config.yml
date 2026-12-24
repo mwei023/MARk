@@ -1,0 +1,26 @@
+tunnel: 00b60aa3-57d2-4fd9-9f3f-33192b4cad48
+credentials-file: /etc/cloudflared/00b60aa3-57d2-4fd9-9f3f-33192b4cad48.json
+
+ingress:
+  # Existing routes on this tunnel; retain these when MARK is added.
+  - hostname: amani.mwei.co.ke
+    service: http://localhost:3001
+    path: /api/*
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+      tlsTimeout: 10s
+
+  - hostname: amani.mwei.co.ke
+    service: http://localhost:5173
+
+  - hostname: poshomill.mwei.co.ke
+    service: http://localhost:5173
+
+  - hostname: farm.mwei.co.ke
+    service: http://localhost:8080
+
+  - hostname: mark.mwei.co.ke
+    service: http://127.0.0.1:8081
+
+  - service: http_status:404
