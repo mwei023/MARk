@@ -149,7 +149,6 @@ export class GitHubWebhookHandler {
     if (
       !payload?.workflow_run ||
       payload.workflow_run.id === undefined ||
-      typeof payload.workflow_run.conclusion !== 'string' ||
       !payload.workflow ||
       typeof payload.workflow.name !== 'string' ||
       !payload.repository ||
@@ -162,6 +161,10 @@ export class GitHubWebhookHandler {
 
     const conclusion = payload.workflow_run.conclusion;
     const run = payload.workflow_run;
+    // GitHub sends workflow_run webhooks for requested and in-progress runs,
+    // where conclusion is null. Accept and deduplicate those deliveries, but
+    // only emit internal events once the run has a terminal conclusion.
+    if (conclusion !== 'failure' && conclusion !== 'timed_out' && conclusion !== 'success') return [];
     const runAttempt = Number.isInteger(run.run_attempt) ? run.run_attempt : 1;
     const eventId = `GH-WORKFLOW-${payload.repository.full_name}-${run.id}-attempt-${runAttempt}`;
     

@@ -92,6 +92,22 @@ test('accepts a signed workflow failure and normalizes numeric run ID', async ()
   assert.equal(events[0].data.runId, '777003');
 });
 
+test('accepts and ignores a signed nonterminal workflow run delivery', async () => {
+  const payload = makePayload();
+  payload.workflow_run.conclusion = null;
+  payload.workflow_run.status = 'in_progress';
+  let recorded = 0;
+  const response = await invokeWithStore(
+    { emit: async () => assert.fail('nonterminal runs must not emit an event') },
+    makeRequest(payload),
+    new MemoryDeliveryStore(),
+    async () => { recorded++; },
+  );
+  assert.equal(response.statusCode, 202);
+  assert.deepEqual(response.body, { status: 'accepted', queued: 0 });
+  assert.equal(recorded, 0);
+});
+
 test('returns 400 for a signed malformed payload', async () => {
   const response = await invokeWithStore({ emit: async () => assert.fail('must not emit') }, makeRequest({ workflow_run: {} }), new MemoryDeliveryStore());
   assert.equal(response.statusCode, 400);
