@@ -11,6 +11,7 @@
  */
 
 import express from 'express';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import * as dotenv from 'dotenv';
 import { eventBus } from '../core/event-bus';
@@ -36,6 +37,8 @@ if (process.env.MARK_REPOSITORIES) {
 
 const app = express();
 app.use(express.json({ limit: '2mb', verify: (req, _res, buffer) => { (req as any).rawBody = Buffer.from(buffer); } }));
+app.use('/ui', express.static(path.resolve(__dirname, '../../public')));
+app.get('/', (_req, res) => res.redirect('/ui/'));
 
 // ─────────────────────────────────────────────────────────────
 // Setup Agents
@@ -123,6 +126,51 @@ app.get('/api/incidents', async (req, res) => {
       error: error.message,
     });
   }
+});
+
+app.get('/api/events/recent', async (req, res) => {
+  try {
+    const limit = Number(req.query.limit ?? 50);
+    res.json({ success: true, events: await incidentStore.getRecentEvents(Number.isFinite(limit) ? limit : 50) });
+  } catch (error: any) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.get('/api/repositories', async (_req, res) => {
+  try {
+    const events = await incidentStore.getRecentEvents(100);
+    const incidents = await incidentStore.getOpenIncidents();
+    const repositories = repositoryRegistry.list().map(repository => {
+      const latest = events.find(event => event.repository === repository.fullName && String(event.type).startsWith('github.workflow.'));
+      return { ...repository, health: latest?.type === 'github.workflow.failed' ? 'failing' : latest ? 'passing' : 'unknown',
+        lastWorkflowAt: latest?.timestamp ?? null, openIncidents: incidents.filter(item => item.context.repository === repository.fullName).length };
+    });
+    res.json({ success: true, repositories });
+  } catch (error: any) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.post('/api/incidents/:id/escalate', async (req, res) => {
+  try {
+    const incident = await incidentStore.getIncident(req.params.id);
+    if (!incident) return res.status(404).json({ success: false, error: 'Incident not found' });
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 1000) : 'Escalated from the local workbench for human review.';
+    await incidentStore.updateStatus(incident.id, 'escalated');
+    await incidentStore.addAction(incident.id, { timestamp: new Date(), agent: 'user', action: 'escalate', tool: 'local_workbench', result: 'success', details: reason });
+    res.json({ success: true, incidentId: incident.id, status: 'escalated' });
+  } catch (error: any) { res.status(500).json({ success: false, error: error.message }); }
+});
+
+app.post('/api/incidents/:id/investigate', async (req, res) => {
+  try {
+    const incident = await incidentStore.getIncident(req.params.id);
+    if (!incident) return res.status(404).json({ success: false, error: 'Incident not found' });
+    if (incident.triggerEvent !== 'github.workflow.failed') return res.status(409).json({ success: false, error: 'Manual investigation currently supports GitHub workflow failures only' });
+    const original = await incidentStore.getTriggerEvent(incident.id);
+    if (!original) return res.status(409).json({ success: false, error: 'Original trigger event is unavailable' });
+    const event = { ...original, id: `MANUAL-${randomUUID()}`, timestamp: new Date(), source: 'api' as const,
+      correlationId: incident.correlationId, data: { ...original.data, manualInvestigationIncidentId: incident.id } };
+    await eventBus.emit(event);
+    res.status(202).json({ success: true, incidentId: incident.id, eventId: event.id, message: 'Investigation completed or queued; refresh the incident timeline shortly.' });
+  } catch (error: any) { res.status(500).json({ success: false, error: error.message }); }
 });
 
 /**

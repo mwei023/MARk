@@ -216,6 +216,37 @@ export class IncidentStore {
     };
   }
 
+  async getTriggerEvent(incidentId: string): Promise<Event | null> {
+    const result = await getPool().query(`
+      SELECT e.id, e.timestamp, e.source, e.type, e.severity, e.correlation_id, e.data
+      FROM event_log e JOIN incidents i ON i.trigger_event_id = e.id WHERE i.id = $1
+    `, [incidentId]);
+    const row = result.rows[0];
+    return row ? { id: row.id, timestamp: row.timestamp, source: row.source, type: row.type,
+      severity: row.severity, correlationId: row.correlation_id, data: row.data } as Event : null;
+  }
+
+  async hasApprovalForIncident(incidentId: string): Promise<boolean> {
+    const result = await getPool().query('SELECT 1 FROM approval_requests WHERE incident_id = $1 LIMIT 1', [incidentId]);
+    return result.rowCount === 1;
+  }
+
+  async getRecentEvents(limit = 50): Promise<Array<Record<string, unknown>>> {
+    const result = await getPool().query(`
+      SELECT id, timestamp, source, type, severity, correlation_id,
+        data->>'repository' AS repository, data->>'workflowName' AS workflow_name,
+        data->>'branch' AS branch, data->>'commit' AS commit,
+        data->>'runId' AS run_id, data->>'conclusion' AS conclusion,
+        processing_status, attempts
+      FROM event_log ORDER BY timestamp DESC LIMIT $1
+    `, [Math.min(Math.max(limit, 1), 100)]);
+    return result.rows.map(row => ({ id: row.id, timestamp: row.timestamp, source: row.source,
+      type: row.type, severity: row.severity, correlationId: row.correlation_id,
+      repository: row.repository, workflowName: row.workflow_name, branch: row.branch,
+      commit: row.commit, runId: row.run_id, conclusion: row.conclusion,
+      processingStatus: row.processing_status, attempts: row.attempts }));
+  }
+
   async addAction(incidentId: string, action: IncidentAction): Promise<void> {
     const pool = getPool();
     await pool.query(`
