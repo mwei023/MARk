@@ -14,7 +14,7 @@ export type EventHandler = (event: Event) => Promise<void> | void;
  */
 export class EventBus extends EventEmitter {
   private handlers: Map<EventType, Set<EventHandler>> = new Map();
-  private allHandlers: Set<EventHandler> = new Set();
+  private allHandlers = new Set<EventHandler>();
   private eventHistory: Event[] = [];
   private maxHistorySize = 10000;
 
@@ -71,25 +71,16 @@ export class EventBus extends EventEmitter {
       this.eventHistory.shift();
     }
 
-    for (const handler of this.allHandlers) {
-      await handler(event);
-    }
-
-    // Notify type-specific subscribers
-    const handlers = this.handlers.get(event.type);
-    if (handlers) {
-      const promises: Promise<void>[] = [];
-      for (const handler of handlers) {
-        try {
-          const result = handler(event);
-          if (result instanceof Promise) {
-            promises.push(result);
-          }
-        } catch (error) {
-          console.error(`[EventBus] Error in handler for ${event.type}:`, error);
-        }
-      }
-      await Promise.all(promises);
+    // Await both wildcard and typed subscribers. In particular, webhook
+    // acknowledgements must not race ahead of incident persistence.
+    const handlers = new Set([
+      ...this.allHandlers,
+      ...(this.handlers.get(event.type) ?? []),
+    ]);
+    const outcomes = await Promise.allSettled([...handlers].map(handler => handler(event)));
+    const failures = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+    if (failures.length) {
+      throw new AggregateError(failures.map(failure => failure.reason), `One or more handlers failed for ${event.type}`);
     }
   }
 

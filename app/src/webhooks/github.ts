@@ -4,15 +4,17 @@
  */
 
 import { Request, Response } from 'express';
-import { createHmac, timingSafeEqual } from 'crypto';
 import { EventBus } from '../core/event-bus';
 import { Event, GitHubWorkflowFailedEvent } from '../core/events';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { incidentStore } from '../core/incident';
 import { DeliveryClaim, PostgresWebhookDeliveryStore, WebhookDeliveryStore } from './delivery-store';
 
 export class GitHubWebhookHandler {
   constructor(
     private eventBus: EventBus,
-    private deliveryStore: WebhookDeliveryStore = new PostgresWebhookDeliveryStore()
+    private deliveryStore: WebhookDeliveryStore = new PostgresWebhookDeliveryStore(),
+    private recordEvent: (event: Event) => Promise<void> = event => incidentStore.recordEvent(event)
   ) {}
 
   /**
@@ -22,18 +24,16 @@ export class GitHubWebhookHandler {
     return async (req: Request, res: Response) => {
       // GitHub sends event type in header
       const eventType = req.headers['x-github-event'] as string;
-      const signature = req.headers['x-hub-signature-256'];
-      const secret = process.env.GITHUB_WEBHOOK_SECRET;
-      const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
-      if (!secret || typeof signature !== 'string' || !rawBody || !this.verifyGitHubSignature(rawBody, signature, secret)) {
-        return res.status(401).json({ error: 'Invalid webhook signature' });
-      }
-
-      if (!eventType) return res.status(400).json({ error: 'Missing GitHub event type' });
+      const signature = req.headers['x-hub-signature-256'] as string;
       const deliveryId = req.headers['x-github-delivery'];
-      if (typeof deliveryId !== 'string' || deliveryId.length === 0 || deliveryId.length > 255) {
+
+      if (!this.verifyGitHubSignature((req as any).rawBody, signature)) {
+        return res.status(401).send('Unauthorized');
+      }
+      if (typeof deliveryId !== 'string' || !deliveryId || deliveryId.length > 255) {
         return res.status(400).json({ error: 'Invalid GitHub delivery ID' });
       }
+      if (!eventType) return res.status(400).json({ error: 'Missing GitHub event type' });
 
       const payload = req.body;
 
@@ -47,29 +47,26 @@ export class GitHubWebhookHandler {
         res.status(400).json({ error: 'Invalid payload' });
         return;
       }
-
       try {
         const claim: DeliveryClaim = await this.deliveryStore.claim(deliveryId, eventType);
-        if (claim === 'processed') {
-          res.status(200).json({ status: 'already processed' });
-          return;
-        }
-        if (claim === 'processing') {
-          res.status(503).json({ error: 'Webhook delivery is already processing' });
-          return;
-        }
-
-        for (const event of internalEvents) {
-          await this.eventBus.emit(event);
-        }
+        if (claim === 'processed') return res.status(200).json({ status: 'already processed' });
+        if (claim === 'processing') return res.status(503).json({ error: 'Webhook delivery is already processing' });
+        // Persist before acknowledging. GitHub expects a fast response; log
+        // retrieval and diagnosis run asynchronously from the durable queue.
+        for (const event of internalEvents) await this.recordEvent(event);
         await this.deliveryStore.markProcessed(deliveryId);
-        res.status(200).json({ status: 'received' });
-      } catch (error) {
-        console.error('[GitHub Webhook] Processing error:', error);
-        await this.deliveryStore.release(deliveryId).catch(releaseError => {
-          console.error('[GitHub Webhook] Failed to release delivery claim:', releaseError);
+        res.status(202).json({ status: 'accepted', queued: internalEvents.length });
+        setImmediate(() => {
+          for (const event of internalEvents) {
+            void this.eventBus.emit(event).catch(error => {
+              console.error(`[GitHub Webhook] Queued event ${event.id} failed; retry worker will pick it up`);
+            });
+          }
         });
-        res.status(503).json({ error: 'Webhook processing failed' });
+      } catch (error) {
+        console.error('[GitHub Webhook] Could not persist delivery:', error);
+        await this.deliveryStore.release(deliveryId).catch(releaseError => console.error('[GitHub Webhook] Could not release delivery claim:', releaseError));
+        res.status(503).json({ error: 'Event could not be durably queued; redeliver this webhook from GitHub' });
       }
     };
   }
@@ -117,13 +114,16 @@ export class GitHubWebhookHandler {
 
   private parsePullRequestEvent(payload: any): Event[] {
     const action = payload.action;
-    const eventType = 
-      action === 'opened' ? 'github.pull_request.opened' :
-      action === 'closed' && payload.pull_request.merged ? 'github.pull_request.merged' :
-      'github.pull_request.opened'; // Default
+    const pullRequest = payload.pull_request;
+    const eventType = action === 'opened' ? 'github.pull_request.opened' :
+      action === 'closed' && pullRequest.merged ? 'github.pull_request.merged' :
+      action === 'closed' ? 'github.pull_request.closed' :
+      ['synchronize', 'reopened', 'ready_for_review', 'converted_to_draft'].includes(action) ? 'github.pull_request.updated' :
+      undefined;
+    if (!eventType) return [];
 
     return [{
-      id: `GH-PR-${payload.pull_request.id}-${Date.now()}`,
+      id: `GH-PR-${pullRequest.id}-${action}-${pullRequest.updated_at || pullRequest.head.sha}`,
       timestamp: new Date(),
       source: 'github',
       type: eventType,
@@ -131,10 +131,16 @@ export class GitHubWebhookHandler {
       correlationId: payload.repository.full_name,
       data: {
         repository: payload.repository.full_name,
-        prNumber: payload.pull_request.number,
-        title: payload.pull_request.title,
-        author: payload.pull_request.user.login,
-        branch: payload.pull_request.head.ref,
+        prNumber: pullRequest.number,
+        title: pullRequest.title,
+        url: pullRequest.html_url,
+        author: pullRequest.user.login,
+        branch: pullRequest.head.ref,
+        headSha: pullRequest.head.sha,
+        baseBranch: pullRequest.base.ref,
+        draft: pullRequest.draft === true,
+        merged: pullRequest.merged === true,
+        mergeCommit: pullRequest.merge_commit_sha,
       },
     }];
   }
@@ -155,11 +161,14 @@ export class GitHubWebhookHandler {
     }
 
     const conclusion = payload.workflow_run.conclusion;
+    const run = payload.workflow_run;
+    const runAttempt = Number.isInteger(run.run_attempt) ? run.run_attempt : 1;
+    const eventId = `GH-WORKFLOW-${payload.repository.full_name}-${run.id}-attempt-${runAttempt}`;
     
     // Only care about failures and completions
     if (conclusion === 'failure' || conclusion === 'timed_out') {
       const event: GitHubWorkflowFailedEvent = {
-        id: `GH-WORKFLOW-${payload.workflow_run.id}-${Date.now()}`,
+        id: eventId,
         timestamp: new Date(),
         source: 'github',
         type: 'github.workflow.failed',
@@ -171,6 +180,8 @@ export class GitHubWebhookHandler {
           commit: payload.workflow_run.head_sha,
           branch: payload.workflow_run.head_branch,
           runId: String(payload.workflow_run.id),
+          runAttempt,
+          runCreatedAt: run.created_at,
           conclusion,
           jobsUrl: payload.workflow_run.jobs_url,
           logsUrl: payload.workflow_run.html_url,
@@ -182,7 +193,7 @@ export class GitHubWebhookHandler {
 
     if (conclusion === 'success') {
       return [{
-        id: `GH-WORKFLOW-${payload.workflow_run.id}-${Date.now()}`,
+        id: eventId,
         timestamp: new Date(),
         source: 'github',
         type: 'github.workflow.completed',
@@ -194,6 +205,8 @@ export class GitHubWebhookHandler {
           commit: payload.workflow_run.head_sha,
           branch: payload.workflow_run.head_branch,
           runId: String(payload.workflow_run.id),
+          runAttempt,
+          runCreatedAt: run.created_at,
         },
       }];
     }
@@ -264,10 +277,11 @@ export class GitHubWebhookHandler {
     return [];
   }
 
-  private verifyGitHubSignature(body: Buffer, signature: string, secret: string): boolean {
-    if (!/^sha256=[0-9a-f]{64}$/i.test(signature)) return false;
-    const expected = Buffer.from(`sha256=${createHmac('sha256', secret).update(body).digest('hex')}`, 'ascii');
-    const provided = Buffer.from(signature, 'ascii');
-    return expected.length === provided.length && timingSafeEqual(expected, provided);
+  private verifyGitHubSignature(body: Buffer | undefined, signature: string | undefined): boolean {
+    const secret = process.env.GITHUB_WEBHOOK_SECRET;
+    if (!secret || !body || !signature || !/^sha256=[a-f0-9]{64}$/i.test(signature)) return false;
+    const expected = Buffer.from(`sha256=${createHmac('sha256', secret).update(body).digest('hex')}`);
+    const supplied = Buffer.from(signature);
+    return expected.length === supplied.length && timingSafeEqual(expected, supplied);
   }
 }

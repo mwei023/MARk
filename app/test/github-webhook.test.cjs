@@ -22,6 +22,7 @@ function makeResponse() {
     body: undefined,
     status(code) { this.statusCode = code; return this; },
     json(value) { this.body = value; return this; },
+    send(value) { this.body = value; return this; },
   };
 }
 
@@ -59,10 +60,10 @@ class MemoryDeliveryStore {
   async release(id) { this.records.delete(id); }
 }
 
-async function invokeWithStore(bus, req, store) {
+async function invokeWithStore(bus, req, store, recordEvent = async () => {}) {
   process.env.GITHUB_WEBHOOK_SECRET = SECRET;
   const response = makeResponse();
-  await new GitHubWebhookHandler(bus, store).handler()(req, response);
+  await new GitHubWebhookHandler(bus, store, recordEvent).handler()(req, response);
   return response;
 }
 
@@ -84,8 +85,8 @@ test('rejects a signature that does not match the exact request body', async () 
 
 test('accepts a signed workflow failure and normalizes numeric run ID', async () => {
   const events = [];
-  const response = await invokeWithStore({ emit: async event => events.push(event) }, makeRequest(makePayload()), new MemoryDeliveryStore());
-  assert.equal(response.statusCode, 200);
+  const response = await invokeWithStore({ emit: async () => {} }, makeRequest(makePayload()), new MemoryDeliveryStore(), async event => events.push(event));
+  assert.equal(response.statusCode, 202);
   assert.equal(events.length, 1);
   assert.equal(events[0].type, 'github.workflow.failed');
   assert.equal(events[0].data.runId, '777003');
@@ -100,9 +101,9 @@ test('returns 400 for a signed malformed payload', async () => {
 test('returns 503 when durable event processing fails', async () => {
   const store = new MemoryDeliveryStore();
   const req = makeRequest(makePayload());
-  const response = await invokeWithStore({ emit: async () => { throw new Error('database unavailable'); } }, req, store);
+  const response = await invokeWithStore({ emit: async () => {} }, req, store, async () => { throw new Error('database unavailable'); });
   assert.equal(response.statusCode, 503);
-  assert.deepEqual(response.body, { error: 'Webhook processing failed' });
+  assert.equal(response.body.error.includes('durably queued'), true);
   assert.equal(store.records.has('test-delivery-1'), false);
 });
 
@@ -114,11 +115,12 @@ test('rejects all requests when the webhook secret is missing', async () => {
 test('a replay of a processed delivery does not emit another event', async () => {
   const events = [];
   const store = new MemoryDeliveryStore();
-  const bus = { emit: async event => events.push(event) };
+  const bus = { emit: async () => {} };
   const req = makeRequest(makePayload());
-  const first = await invokeWithStore(bus, req, store);
-  const replay = await invokeWithStore(bus, req, store);
-  assert.equal(first.statusCode, 200);
+  const persist = async event => events.push(event);
+  const first = await invokeWithStore(bus, req, store, persist);
+  const replay = await invokeWithStore(bus, req, store, persist);
+  assert.equal(first.statusCode, 202);
   assert.equal(replay.statusCode, 200);
   assert.deepEqual(replay.body, { status: 'already processed' });
   assert.equal(events.length, 1);

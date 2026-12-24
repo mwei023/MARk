@@ -6,7 +6,13 @@
   "scripts": {
     "dev": "ts-node src/api/server-v2.ts",
     "dev:old": "ts-node src/api/server.ts",
-    "test": "node --test test/*.test.cjs"
+    "test": "npm run test:webhooks && npm run test:runtime",
+    "test:webhooks": "node --test test/*.test.cjs",
+    "test:runtime": "ts-node src/core/mark-runtime.test.ts",
+    "db:migrate": "ts-node Scripts/migrate.ts",
+    "replay-workflow": "ts-node Scripts/replay-workflow-run.ts",
+    "build": "tsc -p tsconfig.mark.json",
+    "typecheck": "tsc --noEmit -p tsconfig.mark.json"
   },
   "keywords": [],
   "author": "",
@@ -14,6 +20,7 @@
   "dependencies": {
     "@langchain/core": "^1.1.40",
     "@langchain/langgraph": "^1.2.9",
+    "@langchain/ollama": "^1.2.6",
     "csv-parse": "^6.1.0",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
@@ -26,8 +33,8 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
+    "@types/express": "^5.0.3",
     "@types/node": "^25.3.5",
-    "@types/pg": "^8.18.0",
-    "@types/express": "^5.0.1"
+    "@types/pg": "^8.18.0"
   }
 }
