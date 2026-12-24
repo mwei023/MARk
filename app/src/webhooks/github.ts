@@ -7,9 +7,13 @@ import { Request, Response } from 'express';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { EventBus } from '../core/event-bus';
 import { Event, GitHubWorkflowFailedEvent } from '../core/events';
+import { DeliveryClaim, PostgresWebhookDeliveryStore, WebhookDeliveryStore } from './delivery-store';
 
 export class GitHubWebhookHandler {
-  constructor(private eventBus: EventBus) {}
+  constructor(
+    private eventBus: EventBus,
+    private deliveryStore: WebhookDeliveryStore = new PostgresWebhookDeliveryStore()
+  ) {}
 
   /**
    * Express middleware to handle GitHub webhooks
@@ -26,22 +30,46 @@ export class GitHubWebhookHandler {
       }
 
       if (!eventType) return res.status(400).json({ error: 'Missing GitHub event type' });
+      const deliveryId = req.headers['x-github-delivery'];
+      if (typeof deliveryId !== 'string' || deliveryId.length === 0 || deliveryId.length > 255) {
+        return res.status(400).json({ error: 'Invalid GitHub delivery ID' });
+      }
 
       const payload = req.body;
 
       console.log(`[GitHub Webhook] Received ${eventType} event`);
 
+      let internalEvents: Event[];
       try {
-        const internalEvents = this.parseGitHubEvent(eventType, payload);
-        
-        for (const event of internalEvents) {
-          await this.eventBus.emit(event);
-        }
-
-        res.status(200).json({ status: 'received' });
+        internalEvents = this.parseGitHubEvent(eventType, payload);
       } catch (error) {
         console.error('[GitHub Webhook] Parse error:', error);
         res.status(400).json({ error: 'Invalid payload' });
+        return;
+      }
+
+      try {
+        const claim: DeliveryClaim = await this.deliveryStore.claim(deliveryId, eventType);
+        if (claim === 'processed') {
+          res.status(200).json({ status: 'already processed' });
+          return;
+        }
+        if (claim === 'processing') {
+          res.status(503).json({ error: 'Webhook delivery is already processing' });
+          return;
+        }
+
+        for (const event of internalEvents) {
+          await this.eventBus.emit(event);
+        }
+        await this.deliveryStore.markProcessed(deliveryId);
+        res.status(200).json({ status: 'received' });
+      } catch (error) {
+        console.error('[GitHub Webhook] Processing error:', error);
+        await this.deliveryStore.release(deliveryId).catch(releaseError => {
+          console.error('[GitHub Webhook] Failed to release delivery claim:', releaseError);
+        });
+        res.status(503).json({ error: 'Webhook processing failed' });
       }
     };
   }
@@ -112,6 +140,20 @@ export class GitHubWebhookHandler {
   }
 
   private parseWorkflowRunEvent(payload: any): Event[] {
+    if (
+      !payload?.workflow_run ||
+      payload.workflow_run.id === undefined ||
+      typeof payload.workflow_run.conclusion !== 'string' ||
+      !payload.workflow ||
+      typeof payload.workflow.name !== 'string' ||
+      !payload.repository ||
+      typeof payload.repository.full_name !== 'string' ||
+      typeof payload.workflow_run.head_sha !== 'string' ||
+      typeof payload.workflow_run.head_branch !== 'string'
+    ) {
+      throw new Error('Workflow run payload is missing required fields');
+    }
+
     const conclusion = payload.workflow_run.conclusion;
     
     // Only care about failures and completions
