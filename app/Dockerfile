@@ -13,6 +13,9 @@ COPY src ./src
 COPY public ./public
 COPY Scripts ./Scripts
 
+# The host checkout is mounted read-only at /workspace with host ownership.
+RUN git config --global --add safe.directory /workspace
+
 ENV NODE_ENV=production
 EXPOSE 3001
 
