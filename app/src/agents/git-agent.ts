@@ -399,6 +399,10 @@ export class GitAgent extends Agent {
       createdRequestId = request.id;
       if (autoEnabled) {
         const repairBranch = await ensureRepairBranch(request);
+        await incidentStore.mergeApprovalOutcome(request.id, {
+          repairBranch: repairBranch.branch,
+          repairCommit: repairBranch.commitSha,
+        });
         await incidentStore.addAction(incidentId, {
           timestamp: new Date(), agent: this.name, action: 'start_bounded_auto_fix', tool: 'github_ci_patch_rule',
           result: 'success', details: `Pushed the reviewed ALSA repair to ${repairBranch.branch}. GitHub Actions must pass before MARK opens a draft PR.`,
@@ -488,6 +492,17 @@ export class GitAgent extends Agent {
     const proposalPayload = request.payload as Record<string, any>;
     if (proposalPayload.autoFixRule === 'alsa_ci_dependency' && !postMerge) {
       if (conclusion === 'success') {
+        const expectedCommit = (request.outcome as Record<string, any> | undefined)?.repairCommit;
+        if (typeof expectedCommit !== 'string' || expectedCommit !== data.commit) {
+          await incidentStore.finishApprovalRequest(request.id, 'failed', { repairValidation: { conclusion: 'commit_mismatch', expectedCommit, actualCommit: data.commit, runId: data.runId } });
+          await incidentStore.updateStatus(request.incidentId, 'escalated');
+          await incidentStore.addAction(request.incidentId, {
+            timestamp: new Date(), agent: this.name, action: 'auto_fix_commit_mismatch', tool: 'github_workflow',
+            result: 'failure', details: 'CI passed on a different commit than the repair MARk staged. No draft PR was opened.',
+            args: { proposalId: request.id, expectedCommit, actualCommit: data.commit, runId: data.runId },
+          });
+          return;
+        }
         const pull = await createDraftPullRequest(request, String(data.commit ?? ''));
         await incidentStore.finishApprovalRequest(request.id, 'completed', { pullRequest: { ...pull, headSha: data.commit, state: 'open', draft: true } });
         await incidentStore.addAction(request.incidentId, {
