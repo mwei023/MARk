@@ -11,7 +11,8 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { repositoryRegistry } from '../repositories/registry';
 import { randomUUID } from 'node:crypto';
-import { prepareAlsaWorkflowFix } from './github-pull-request';
+import { createDraftPullRequest, ensureRepairBranch, prepareAlsaWorkflowFix } from './github-pull-request';
+import { isAutoFixRuleEnabled } from './repair-policy';
 
 const execFilePromise = promisify(execFile);
 
@@ -273,14 +274,15 @@ export class GitAgent extends Agent {
 
       await incidentStore.addAction(incident.id, fixResult.action);
 
-      if (diagnosis.proposalKind === 'alsa_ci_dependency') {
-        await this.createAutomaticProposal(incident.id, repository, data.branch, diagnosis.failureType);
-      }
+      const proposalPrepared = diagnosis.proposalKind === 'alsa_ci_dependency'
+        ? await this.createAutomaticProposal(incident.id, repository, data.branch, diagnosis.failureType)
+        : false;
 
-      // Any prepared PR remains pending until an explicit one-time approval.
-      console.log('[GitAgent] Investigation completed; repository changes remain approval-gated.');
+      // Repair proposals remain reviewable; only the configured narrow rule may stage a branch.
+      console.log(`[GitAgent] Investigation completed; ${proposalPrepared ? 'repair proposal recorded' : 'no automatic repair matched'}.`);
       await incidentStore.updateStatus(incident.id, 'open');
 
+      if (!proposalPrepared) {
         // Emit event for escalation
         await eventBus.emit({
           id: `EVT-${Date.now()}`,
@@ -295,6 +297,7 @@ export class GitAgent extends Agent {
             suggestion: fixResult.result,
           },
         } as any);
+      }
     } catch (error) {
       console.error('[GitAgent] Error handling event:', error);
       await incidentStore.updateStatus(incident.id, 'escalated');
@@ -367,9 +370,10 @@ export class GitAgent extends Agent {
     }
   }
 
-  private async createAutomaticProposal(incidentId: string, repository: { owner: string; name: string; defaultBranch: string }, branch: unknown, failureType: string): Promise<void> {
-    if (await incidentStore.hasApprovalForIncident(incidentId)) return;
+  private async createAutomaticProposal(incidentId: string, repository: { owner: string; name: string; defaultBranch: string }, branch: unknown, failureType: string): Promise<boolean> {
+    if (await incidentStore.hasApprovalForIncident(incidentId)) return true;
     const baseBranch = typeof branch === 'string' && branch ? branch : repository.defaultBranch;
+    let createdRequestId: string | undefined;
     try {
       const payload = await prepareAlsaWorkflowFix(repository.owner, repository.name, baseBranch);
       if (!payload) {
@@ -377,30 +381,47 @@ export class GitAgent extends Agent {
           timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
           result: 'success', details: 'No safe ALSA CI patch matched the current base branch; no approval request was created.',
         });
-        return;
+        return false;
       }
 
       const id = `APR-${randomUUID()}`;
+      const autoEnabled = isAutoFixRuleEnabled('alsa_ci_dependency');
       const request = await incidentStore.createApprovalRequest({
         id,
         incidentId,
         action: payload.title,
         reason: `${payload.body} Diagnosed as ${failureType}; base ${payload.baseBranch} at ${payload.baseSha}.`,
-        payload: payload as unknown as Record<string, unknown>,
+        payload: { ...payload, ...(autoEnabled ? { autoFixRule: 'alsa_ci_dependency' } : {}) } as unknown as Record<string, unknown>,
         tokenHash: null,
         tokenExpiresAt: null,
+        autoApproved: autoEnabled,
       });
+      createdRequestId = request.id;
+      if (autoEnabled) {
+        const repairBranch = await ensureRepairBranch(request);
+        await incidentStore.addAction(incidentId, {
+          timestamp: new Date(), agent: this.name, action: 'start_bounded_auto_fix', tool: 'github_ci_patch_rule',
+          result: 'success', details: `Pushed the reviewed ALSA repair to ${repairBranch.branch}. GitHub Actions must pass before MARK opens a draft PR.`,
+          args: { proposalId: request.id, branch: repairBranch.branch, commit: repairBranch.commitSha, rule: 'alsa_ci_dependency' },
+        });
+        return true;
+      }
       await incidentStore.addAction(incidentId, {
         timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
         result: 'success',
         details: `Prepared draft PR proposal ${request.id} for ${payload.baseBranch}; explicit approval is required before any GitHub write.`,
         args: { proposalId: request.id, title: payload.title, files: payload.files.map(file => file.path) },
       });
+      return true;
     } catch (error) {
+      if (createdRequestId) {
+        await incidentStore.finishApprovalRequest(createdRequestId, 'failed', { preparationError: error instanceof Error ? error.message.slice(0, 500) : 'Could not stage repair branch' });
+      }
       await incidentStore.addAction(incidentId, {
         timestamp: new Date(), agent: this.name, action: 'prepare_fix_proposal', tool: 'github_ci_patch_rule',
         result: 'failure', details: error instanceof Error ? error.message.slice(0, 500) : 'Could not prepare a safe fix proposal',
       });
+      return false;
     }
   }
 
@@ -463,6 +484,28 @@ export class GitAgent extends Agent {
       details: `${verification.stage} workflow ${data.workflowName || 'unknown'} ${conclusion} on ${data.branch || 'unknown branch'}${data.runId ? ` (run ${data.runId})` : ''}.`,
       args: { proposalId: request.id, runId: data.runId, runAttempt: verification.runAttempt, commit: data.commit },
     });
+
+    const proposalPayload = request.payload as Record<string, any>;
+    if (proposalPayload.autoFixRule === 'alsa_ci_dependency' && !postMerge) {
+      if (conclusion === 'success') {
+        const pull = await createDraftPullRequest(request, String(data.commit ?? ''));
+        await incidentStore.finishApprovalRequest(request.id, 'completed', { pullRequest: { ...pull, headSha: data.commit, state: 'open', draft: true } });
+        await incidentStore.addAction(request.incidentId, {
+          timestamp: new Date(), agent: this.name, action: 'open_ci_verified_draft_pr', tool: 'github_pull_request',
+          result: 'success', details: `Repair branch passed CI. Opened draft PR #${pull.number}; a human still reviews and merges it.`,
+          args: { proposalId: request.id, number: pull.number, url: pull.url, branch: pull.branch, testedCommit: data.commit },
+        });
+      } else {
+        await incidentStore.finishApprovalRequest(request.id, 'failed', { repairValidation: { conclusion, commit: data.commit, runId: data.runId } });
+        await incidentStore.updateStatus(request.incidentId, 'escalated');
+        await incidentStore.addAction(request.incidentId, {
+          timestamp: new Date(), agent: this.name, action: 'auto_fix_ci_failed', tool: 'github_workflow',
+          result: 'failure', details: 'The automatic repair branch failed GitHub Actions. No draft PR was opened; human review is needed.',
+          args: { proposalId: request.id, commit: data.commit, runId: data.runId },
+        });
+      }
+      return;
+    }
 
     if (conclusion === 'failure' && data.runId) {
       const logResult = await this.executeTool('fetch_logs', { runId: data.runId, repository }, { environment: 'production' });

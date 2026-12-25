@@ -94,8 +94,8 @@ function parseProposal(request: ApprovalRequest): PullRequestProposal {
   return value;
 }
 
-/** Create a draft PR from only the exact files a human reviewed and approved. */
-export async function createDraftPullRequest(request: ApprovalRequest): Promise<{ number: number; url: string; branch: string; base: string }> {
+/** Push only the exact files in an approved proposal to its isolated repair branch. */
+export async function ensureRepairBranch(request: ApprovalRequest): Promise<{ branch: string; commitSha: string }> {
   const proposal = parseProposal(request);
   const repoPath = `/repos/${encodeURIComponent(proposal.owner)}/${encodeURIComponent(proposal.repository)}`;
 
@@ -103,11 +103,8 @@ export async function createDraftPullRequest(request: ApprovalRequest): Promise<
   if (ref.body.object?.sha !== proposal.baseSha) throw new Error('The base branch changed after review. Create a new proposal against the latest commit.');
   const baseCommitSha = ref.body.object.sha as string;
   const branch = `mark-fix-${request.id}`;
-  const existingPulls = await githubRequest(`${repoPath}/pulls?state=all&head=${encodeURIComponent(`${proposal.owner}:${branch}`)}&base=${encodeURIComponent(proposal.baseBranch)}`);
-  const existingPull = Array.isArray(existingPulls.body) ? existingPulls.body[0] : undefined;
-  if (existingPull) return { number: existingPull.number, url: existingPull.html_url, branch, base: proposal.baseBranch };
-
   const existingRef = await githubRequestAllowNotFound(`${repoPath}/git/ref/heads/${encodeURIComponent(branch)}`);
+  if (existingRef) return { branch, commitSha: String(existingRef.body.object?.sha ?? '') };
   if (!existingRef) {
     const baseCommit = await githubRequest(`${repoPath}/git/commits/${baseCommitSha}`);
     const treeEntries: Array<{ path: string; mode: string; type: string; sha: string }> = [];
@@ -128,13 +125,26 @@ export async function createDraftPullRequest(request: ApprovalRequest): Promise<
       if (!(error instanceof Error) || !error.message.startsWith('GitHub API 422:')) throw error;
       if (!await githubRequestAllowNotFound(`${repoPath}/git/ref/heads/${encodeURIComponent(branch)}`)) throw error;
     }
+    return { branch, commitSha: String(commit.body.sha) };
   }
+  throw new Error('Could not create the repair branch');
+}
+
+/** Create a draft PR after a human approval or successful CI for the repair branch. */
+export async function createDraftPullRequest(request: ApprovalRequest, validatedCommitSha?: string): Promise<{ number: number; url: string; branch: string; base: string }> {
+  const proposal = parseProposal(request);
+  const repoPath = `/repos/${encodeURIComponent(proposal.owner)}/${encodeURIComponent(proposal.repository)}`;
+  const { branch, commitSha } = await ensureRepairBranch(request);
+  if (validatedCommitSha && commitSha !== validatedCommitSha) throw new Error('Repair branch changed after CI validation; refusing to open a draft PR.');
+  const existingPulls = await githubRequest(`${repoPath}/pulls?state=all&head=${encodeURIComponent(`${proposal.owner}:${branch}`)}&base=${encodeURIComponent(proposal.baseBranch)}`);
+  const existingPull = Array.isArray(existingPulls.body) ? existingPulls.body[0] : undefined;
+  if (existingPull) return { number: existingPull.number, url: existingPull.html_url, branch, base: proposal.baseBranch };
 
   const pull = await githubRequest(`${repoPath}/pulls`, 'POST', {
     title: `[MARK] ${request.action}`.slice(0, 250),
     head: branch,
     base: proposal.baseBranch,
-    body: `${request.reason}\n\nIncident: ${request.incidentId}\n\nThis draft pull request was created after an explicit MARK approval. Review the changes and CI results before merging.`,
+    body: `${request.reason}\n\nIncident: ${request.incidentId}\n\nThis draft pull request was created after ${validatedCommitSha ? 'the repair branch passed GitHub Actions' : 'an explicit MARK approval'}. Review the changes before merging.`,
     draft: true,
   });
   return { number: pull.body.number, url: pull.body.html_url, branch, base: proposal.baseBranch };

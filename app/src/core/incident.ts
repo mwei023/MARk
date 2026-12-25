@@ -275,12 +275,15 @@ export class IncidentStore {
     payload: Record<string, unknown>;
     tokenHash: string | null;
     tokenExpiresAt: Date | null;
+    autoApproved?: boolean;
   }): Promise<ApprovalRequest> {
     const result = await getPool().query(`
-      INSERT INTO approval_requests (id, incident_id, action, reason, payload, token_hash, token_expires_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      INSERT INTO approval_requests (id, incident_id, action, reason, approved, approved_at, status, payload, token_hash, token_expires_at)
+      VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 THEN NOW() ELSE NULL END,
+        CASE WHEN $5 THEN 'approved' ELSE 'pending' END, $6, $7, $8)
       RETURNING *
-    `, [input.id, input.incidentId, input.action, input.reason, JSON.stringify(input.payload), input.tokenHash, input.tokenExpiresAt]);
+    `, [input.id, input.incidentId, input.action, input.reason, input.autoApproved ?? false,
+      JSON.stringify(input.payload), input.tokenHash, input.tokenExpiresAt]);
     return this.mapApprovalRequest(result.rows[0]);
   }
 
